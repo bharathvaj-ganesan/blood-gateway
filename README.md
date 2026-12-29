@@ -65,6 +65,8 @@ It runs without any. To add providers, model names, prices and fallbacks, start 
 
 Red is the path of a request. It works from memory and never waits for SQLite.
 
+The reasons behind the design are in the [decision records](docs/adr/README.md).
+
 ## License
 
 [MIT](LICENSE)
