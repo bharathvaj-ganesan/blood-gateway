@@ -345,6 +345,9 @@ const tests = {
     const poor = (await (await admin("GET", "keys")).json()).find(k => k.name === "poor");
     const r = await post("/v1/chat/completions", ask("oai/long", { stream: true }));
     const text = r.text();
+    const held = await (await fetch(URL_ + "/backstage/metrics", { headers: { "x-requested-with": "blood-gateway" } })).text();
+    assert.match(held, /gateway_requests_running 1\n/);
+    assert.match(held, /gateway_body_bytes_held 0\n/, "a body is kept although its answer has begun");
     server.kill("SIGTERM");
     await sleep(400);
     // A new connection: a kept one may still be served.

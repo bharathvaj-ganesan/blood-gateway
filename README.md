@@ -15,6 +15,7 @@ The behaviour follows the original, the code is new.
 You need Blood 0.0.25 and clang.
 
 ```sh
+blood pkg fetch
 blood build
 ./blood_gateway keys create my-app          # prints bgw_..., once
 OPENAI_API_KEY=sk-... ./blood_gateway serve

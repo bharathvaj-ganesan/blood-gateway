@@ -98,8 +98,13 @@ await Promise.all(Array.from({ length: 32 }, async () => { while (Date.now() < e
 let ok = server.exitCode === null && server.signalCode === null;
 if (ok) {
   settling = true;
-  await new Promise(r => setTimeout(r, 1500));
-  const metrics = await send("GET", "/backstage/metrics", "");
+  // A new connection each time, and some patience: this much traffic can use up the local ports.
+  let metrics, why;
+  for (let i = 0; i < 20 && !metrics; i++) {
+    await new Promise(r => setTimeout(r, 1500));
+    metrics = await fetch(`http://127.0.0.1:${PORT}/backstage/metrics`, { headers: { "x-requested-with": "blood-gateway", connection: "close" }, signal: AbortSignal.timeout(5000) }).then(r => r.text(), e => { why = e.cause ?? e; });
+  }
+  if (why) console.log("reading the metrics failed at first:", String(why));
   for (const line of ["gateway_requests_running 0", "gateway_body_bytes_held 0", "gateway_log_rows_queued 0"]) if (!metrics?.includes(line + "\n")) { ok = false; console.log("expected", line, "\n", metrics?.split("\n").filter(l => l.includes(line.split(" ")[0]))); }
 } else console.log("the server ended:", server.exitCode, server.signalCode, "\n" + log, "\nlast requests:\n" + recent.join("\n"));
 console.log(count, "requests, statuses", JSON.stringify(statuses));

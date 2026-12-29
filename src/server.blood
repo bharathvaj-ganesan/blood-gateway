@@ -161,7 +161,7 @@ priv fn chat(gw: Gateway, mut conn: Conn, r: Request, format: Kind) needs { Io }
         let key = gw.authenticate(mut call, r, false)?
         let body = gw.take_body(mut conn, mut call, r, key)?
         let size = body.len()
-        let request = try { read_chat(format, move body, r.header("anthropic-beta"))? } catch { BadRequest { message } => fail refuse(400, "invalid_request_error", message) }
+        let request = try { read_chat(format, body, r.header("anthropic-beta"))? } catch { BadRequest { message } => fail refuse(400, "invalid_request_error", message) }
         // Image data is not text: counting it as tokens would hold far too much.
         call.input_estimate = tokens_of_bytes(size.saturating_sub(request.image_bytes)) + if request.has_images { 1500 } else { 0 }
         call.row.route = short_text(request.model, 200)
@@ -170,6 +170,7 @@ priv fn chat(gw: Gateway, mut conn: Conn, r: Request, format: Kind) needs { Io }
         call.row.route = to.name.clone()
         if !key.allows(to.names) { fail not_allowed(key, to.name) }
         gw.admit(mut call, key, request.max_tokens, to.chain[0].targets)?
+        call.body = move body
         gw.run(mut conn, mut call, Job.Chat { request }, to.chain)
     } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
     settle(gw, mut conn, mut call, outcome)
@@ -192,7 +193,8 @@ priv fn embeddings(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
         call.row.route = to.name.clone()
         if !key.allows(to.names) { fail not_allowed(key, to.name) }
         gw.admit(mut call, key, .Some(0), to.chain[0].targets)?
-        gw.run(mut conn, mut call, Job.Embed { body, model }, to.chain)
+        call.body = move body
+        gw.run(mut conn, mut call, Job.Embed { model }, to.chain)
     } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
     settle(gw, mut conn, mut call, outcome)
 }
@@ -332,7 +334,8 @@ priv fn passthrough(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
             for f in FORWARDED { if f == h.0 { headers.push(h.clone()) } }
         }
         let base = if to.0.targets.len() > 0 { to.0.targets[0].target.base_url.clone() } else { "" }
-        gw.run(mut conn, mut call, Job.Pass { method: method_of(r.method), target: join_url(base, path, r.query, kind), headers, body, kind }, [to.0])
+        call.body = move body
+        gw.run(mut conn, mut call, Job.Pass { method: method_of(r.method), target: join_url(base, path, r.query, kind), headers, kind }, [to.0])
     } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
     settle(gw, mut conn, mut call, outcome)
 }

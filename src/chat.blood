@@ -1,8 +1,8 @@
 /// Reading client chat requests, and the provider-neutral form used to translate between APIs.
 namespace blood_gateway
 
-/// What the gateway needs to know about a chat request before it picks a provider. The body itself
-/// stays as the client sent it: when the provider speaks the same API it is forwarded almost as is.
+/// What the gateway needs to know about a chat request before it picks a provider. The body is kept
+/// apart, as the client sent it: when the provider speaks the same API it is forwarded almost as is.
 pub struct ChatRequest {
     /// `OpenAi` for `/v1/chat/completions`, `Anthropic` for `/v1/messages`.
     pub format: Kind,
@@ -15,7 +15,6 @@ pub struct ChatRequest {
     pub has_images: bool,
     /// Bytes of inline image data. They are not text, so the token estimate leaves them out.
     pub image_bytes: u64,
-    pub raw: Vec<u8>,
     /// The client's `anthropic-beta` header.
     pub beta: str,
 }
@@ -99,7 +98,7 @@ priv fn parse_body(raw: [u8]) -> std.json.Doc fails { BadRequest } {
 priv fn data_url_len(url: str) -> u64 { if url.starts_with("data:") { url.len() } else { 0 } }
 
 /// Reads the head of a chat request in either client format.
-pub fn read_chat(format: Kind, move raw: Vec<u8>, beta: str) -> ChatRequest fails { BadRequest } {
+pub fn read_chat(format: Kind, raw: [u8], beta: str) -> ChatRequest fails { BadRequest } {
     let doc = parse_body(raw)?
     let root = doc.root()
     let model = json_text(root, "model")
@@ -138,23 +137,13 @@ pub fn read_chat(format: Kind, move raw: Vec<u8>, beta: str) -> ChatRequest fail
         format, model, max_tokens, has_tools, has_images, image_bytes, include_usage,
         stream: json_bool(root, "stream"),
         include_reasoning: json_bool(root, "include_reasoning"),
-        raw: move raw,
         beta: beta.clone(),
     }
 }
 
-/// `r` with no body, for the parts that only need to know how to answer.
-pub fn ChatRequest.without_body(r: ChatRequest) -> ChatRequest {
-    ChatRequest {
-        format: r.format, model: r.model.clone(), stream: r.stream, include_usage: r.include_usage,
-        include_reasoning: r.include_reasoning, max_tokens: r.max_tokens, has_tools: r.has_tools,
-        has_images: r.has_images, image_bytes: r.image_bytes, raw: [], beta: r.beta.clone(),
-    }
-}
-
-/// The provider-neutral form of `r`.
-pub fn ChatRequest.canon(r: ChatRequest) -> Canon fails { BadRequest } {
-    let doc = parse_body(r.raw)?
+/// The provider-neutral form of the request with body `raw`.
+pub fn ChatRequest.canon(r: ChatRequest, raw: [u8]) -> Canon fails { BadRequest } {
+    let doc = parse_body(raw)?
     match r.format {
         .Anthropic => canon_messages(doc.root())?,
         .OpenAi | .Gemini => canon_openai(doc.root())?,

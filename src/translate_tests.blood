@@ -9,54 +9,60 @@ priv fn target(kind: Kind) -> Target { Target { kind, base_url: "https://example
 priv fn body_text(r: UpstreamRequest) -> str { std.text.from_utf8_lossy(r.body) }
 
 test "an openai request is forwarded with only the model and usage option changed" {
-    let r = read_chat(.OpenAi, std.bytes.of_str("{\"model\":\"m\",\"seed\":1.50,\"messages\":[{\"role\":\"user\",\"content\":\"hé\"}],\"stream\":true,\"include_reasoning\":true}"), "")?
-    let up = build_chat(target(.OpenAi), r)?
+    let raw = std.bytes.of_str("{\"model\":\"m\",\"seed\":1.50,\"messages\":[{\"role\":\"user\",\"content\":\"hé\"}],\"stream\":true,\"include_reasoning\":true}")
+    let r = read_chat(.OpenAi, raw, "")?
+    let up = build_chat(target(.OpenAi), r, raw)?
     assert up.path == "/chat/completions"
     assert body_text(up) == "{\"model\":\"real-model\",\"stream_options\":{\"include_usage\":true},\"seed\":1.50,\"messages\":[{\"role\":\"user\",\"content\":\"hé\"}],\"stream\":true}"
     assert up.dropped.len() == 0
 }
 
 test "a repeated model key reaches the provider once" {
-    let r = read_chat(.OpenAi, std.bytes.of_str("{\"model\":\"cheap\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"model\":\"dear\"}"), "")?
+    let raw = std.bytes.of_str("{\"model\":\"cheap\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"model\":\"dear\"}")
+    let r = read_chat(.OpenAi, raw, "")?
     assert r.model == "dear"
-    assert body_text(build_chat(target(.OpenAi), r)?) == "{\"model\":\"real-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}"
+    assert body_text(build_chat(target(.OpenAi), r, raw)?) == "{\"model\":\"real-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}"
 }
 
 test "openai to anthropic" {
-    let r = read_chat(.OpenAi, std.bytes.of_str(OPENAI_BODY), "")?
+    let raw = std.bytes.of_str(OPENAI_BODY)
+    let r = read_chat(.OpenAi, raw, "")?
     assert r.has_images && r.has_tools && r.stream
     assert r.image_bytes == 26
-    let up = build_chat(target(.Anthropic), r)?
+    let up = build_chat(target(.Anthropic), r, raw)?
     assert up.path == "/v1/messages"
     assert body_text(up) == "{\"model\":\"real-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what is this\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"QUJD\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"look\",\"input\":{\"x\":1}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"a cat\"}]}],\"system\":\"be brief\",\"tools\":[{\"name\":\"look\",\"description\":\"see\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"any\"},\"temperature\":0.20,\"max_tokens\":50,\"stop_sequences\":[\"END\"],\"stream\":true}"
     assert up.dropped == ["seed"]
 }
 
 test "openai to gemini" {
-    let r = read_chat(.OpenAi, std.bytes.of_str(OPENAI_BODY), "")?
-    let up = build_chat(target(.Gemini), r)?
+    let raw = std.bytes.of_str(OPENAI_BODY)
+    let r = read_chat(.OpenAi, raw, "")?
+    let up = build_chat(target(.Gemini), r, raw)?
     assert up.path == "/v1beta/models/real-model:streamGenerateContent?alt=sse"
     assert body_text(up) == "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"what is this\"},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"QUJD\"}}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"look\",\"args\":{\"x\":1}}}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"look\",\"response\":{\"result\":\"a cat\"}}}]}],\"systemInstruction\":{\"parts\":[{\"text\":\"be brief\"}]},\"tools\":[{\"functionDeclarations\":[{\"name\":\"look\",\"description\":\"see\",\"parametersJsonSchema\":{\"type\":\"object\"}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}},\"generationConfig\":{\"maxOutputTokens\":50,\"temperature\":0.20,\"stopSequences\":[\"END\"]}}"
 }
 
 test "anthropic to openai" {
-    let r = read_chat(.Anthropic, std.bytes.of_str(ANTHROPIC_BODY), "")?
-    let up = build_chat(target(.OpenAi), r)?
+    let raw = std.bytes.of_str(ANTHROPIC_BODY)
+    let r = read_chat(.Anthropic, raw, "")?
+    let up = build_chat(target(.OpenAi), r, raw)?
     assert body_text(up) == "{\"model\":\"real-model\",\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":\"hi \\\"there\\\"\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"look\",\"arguments\":\"{\\\"x\\\":1}\"}}]},{\"role\":\"tool\",\"content\":\"a cat\",\"tool_call_id\":\"t1\"},{\"role\":\"user\",\"content\":\"so?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"look\",\"description\":\"\",\"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":\"required\",\"max_tokens\":64,\"stop\":[\"END\"]}"
     assert up.dropped == ["top_k"]
 }
 
 test "thinking keeps max_tokens above its budget and drops sampling" {
-    let r = read_chat(.OpenAi, std.bytes.of_str("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":\"medium\",\"max_completion_tokens\":100,\"temperature\":1}"), "")?
+    let raw = std.bytes.of_str("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":\"medium\",\"max_completion_tokens\":100,\"temperature\":1}")
+    let r = read_chat(.OpenAi, raw, "")?
     let t = target(.Anthropic)
     t.reasoning = true
-    assert body_text(build_chat(t, r)?) == "{\"model\":\"real-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096},\"max_tokens\":5120}"
+    assert body_text(build_chat(t, r, raw)?) == "{\"model\":\"real-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096},\"max_tokens\":5120}"
 }
 
 priv fn refusal(format: Kind, body: str) -> str {
     try {
-        let r = read_chat(format, std.bytes.of_str(body), "")?
-        let _ = build_chat(target(if format is .OpenAi { .Anthropic } else { .OpenAi }), r)?
+        let r = read_chat(format, body, "")?
+        let _ = build_chat(target(if format is .OpenAi { .Anthropic } else { .OpenAi }), r, body)?
         "accepted"
     } catch { BadRequest { message } => message }
 }
@@ -75,7 +81,7 @@ test "bad requests say what is wrong" {
 priv fn play(kind: Kind, format: Kind, events: [(str, str)], include_usage: bool) -> str {
     let r = ChatRequest {
         format, model: "alias", stream: true, include_usage, include_reasoning: false, max_tokens: .None,
-        has_tools: false, has_images: false, image_bytes: 0, raw: [], beta: "",
+        has_tools: false, has_images: false, image_bytes: 0, beta: "",
     }
     let d = Decoder.new(kind, format, include_usage)
     let e = Encoder.new(r, "id", 1, 9)

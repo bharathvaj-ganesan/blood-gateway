@@ -21,11 +21,11 @@ pub struct UpstreamRequest {
     pub dropped: Vec<str> = [],
 }
 
-pub fn build_chat(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
+pub fn build_chat(t: Target, r: ChatRequest, raw: [u8]) -> UpstreamRequest fails { BadRequest } {
     match t.kind {
-        .OpenAi => if r.format is .OpenAi { forward_openai(t, r)? } else { to_openai(t, r)? },
-        .Anthropic => if r.format is .Anthropic { forward_anthropic(t, r)? } else { to_anthropic(t, r)? },
-        .Gemini => to_gemini(t, r)?,
+        .OpenAi => if r.format is .OpenAi { forward_openai(t, r, raw)? } else { to_openai(t, r, raw)? },
+        .Anthropic => if r.format is .Anthropic { forward_anthropic(t, r, raw)? } else { to_anthropic(t, r, raw)? },
+        .Gemini => to_gemini(t, r, raw)?,
     }
 }
 
@@ -33,16 +33,16 @@ priv fn parsed(raw: [u8]) -> std.json.Doc fails { BadRequest } {
     try { std.json.Doc.parse_bytes(raw)? } catch { std.json.Bad { .. } => fail BadRequest { message: "body is not valid JSON" } }
 }
 
-priv fn forward_openai(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
-    let doc = parsed(r.raw)?
+priv fn forward_openai(t: Target, r: ChatRequest, raw: [u8]) -> UpstreamRequest fails { BadRequest } {
+    let doc = parsed(raw)?
     let set: Vec<(str, str)> = [("model", quoted(t.model))]
     if r.stream && !t.no_stream_options { set.push(("stream_options", "{\"include_usage\":true}")) }
     // `include_reasoning` is this gateway's own field, and OpenAI refuses fields it does not know.
     UpstreamRequest { path: "/chat/completions", body: rewrite_object(doc.root(), set, ["include_reasoning"]) }
 }
 
-priv fn forward_anthropic(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
-    let doc = parsed(r.raw)?
+priv fn forward_anthropic(t: Target, r: ChatRequest, raw: [u8]) -> UpstreamRequest fails { BadRequest } {
+    let doc = parsed(raw)?
     UpstreamRequest { path: "/v1/messages", body: rewrite_object(doc.root(), [("model", quoted(t.model))], []) }
 }
 
@@ -78,9 +78,9 @@ pub fn split_data_url(url: str) -> Option<(str, str)> {
 
 // To an OpenAI-compatible server
 
-priv fn to_openai(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
-    let c = r.canon()?
-    let b = std.bytes.Bytes.with_capacity(r.raw.len() + 256)
+priv fn to_openai(t: Target, r: ChatRequest, raw: [u8]) -> UpstreamRequest fails { BadRequest } {
+    let c = r.canon(raw)?
+    let b = std.bytes.Bytes.with_capacity(raw.len + 256)
     b.push_str("{\"model\":${quoted(t.model)},\"messages\":[")
     for i in 0..c.messages.len() {
         if i > 0 { b.push_byte(',') }
@@ -170,8 +170,8 @@ priv fn effort_budget(effort: str) -> u64 {
     match effort { "minimal" => 512, "low" => 1024, "medium" => 4096, "high" => 16384, _ => 0 }
 }
 
-priv fn to_anthropic(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
-    let c = r.canon()?
+priv fn to_anthropic(t: Target, r: ChatRequest, raw: [u8]) -> UpstreamRequest fails { BadRequest } {
+    let c = r.canon(raw)?
     if c.n > 1 { fail BadRequest { message: "n > 1 is not supported by this provider" } }
     let system = ""
     // Anthropic wants alternating roles, so neighbours with the same role become one message.
@@ -185,7 +185,7 @@ priv fn to_anthropic(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRe
         let role = if m.role is .Assistant { "assistant" } else { "user" }
         add_turn(mut turns, role, anthropic_blocks(m))
     }
-    let b = std.bytes.Bytes.with_capacity(r.raw.len() + 256)
+    let b = std.bytes.Bytes.with_capacity(raw.len + 256)
     b.push_str("{\"model\":${quoted(t.model)},\"messages\":[")
     for i in 0..turns.len() {
         if i > 0 { b.push_byte(',') }
@@ -277,8 +277,8 @@ priv fn anthropic_blocks(m: Message) -> str {
 
 // To Gemini
 
-priv fn to_gemini(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
-    let c = r.canon()?
+priv fn to_gemini(t: Target, r: ChatRequest, raw: [u8]) -> UpstreamRequest fails { BadRequest } {
+    let c = r.canon(raw)?
     if c.n > 1 { fail BadRequest { message: "n > 1 is not supported by this provider" } }
     let system = ""
     let turns: Vec<(str, str)> = []
@@ -297,7 +297,7 @@ priv fn to_gemini(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadReque
             },
         }
     }
-    let b = std.bytes.Bytes.with_capacity(r.raw.len() + 256)
+    let b = std.bytes.Bytes.with_capacity(raw.len + 256)
     b.push_str("{\"contents\":[")
     for i in 0..turns.len() {
         if i > 0 { b.push_byte(',') }
@@ -415,7 +415,7 @@ pub fn path_segment(s: str) -> str {
 
 // Embeddings: clients send the OpenAI shape
 
-pub fn build_embeddings(t: Target, raw: Vec<u8>) -> UpstreamRequest fails { BadRequest } {
+pub fn build_embeddings(t: Target, raw: [u8]) -> UpstreamRequest fails { BadRequest } {
     let doc = parsed(raw)?
     let root = doc.root()
     match t.kind {

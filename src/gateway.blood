@@ -69,6 +69,8 @@ pub struct Call {
     pub format: Kind = .OpenAi,
     pub key: Option<ApiKey> = .None,
     pub ticket: Ticket = Ticket {},
+    /// The client's body, kept only while another attempt may need it.
+    pub body: Vec<u8> = [],
     pub body_bytes: u64 = 0,
     pub input_estimate: u64 = 0,
     /// Output tokens counted from the events that passed, for providers that report none.
@@ -159,6 +161,14 @@ pub fn Gateway.take_body(gw: Gateway, mut conn: Conn, mut call: Call, r: Request
         .TooLarge => fail too_large(max),
         .Broken => fail refuse(400, "invalid_request_error", "could not read the request body"),
     }
+}
+
+/// Lets go of the body once the answer has begun, since nothing is tried again after that. A stream
+/// may run for minutes.
+pub fn Gateway.drop_body(gw: Gateway, mut call: Call) {
+    call.body = []
+    gw.live.with { mut l => l.free_body(call.body_bytes) }
+    call.body_bytes = 0
 }
 
 priv fn too_large(max: u64) -> Refusal {

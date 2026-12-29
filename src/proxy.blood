@@ -9,11 +9,11 @@ priv const MAX_ERROR_BYTES: u64 = 65_536
 /// How often a silent provider is checked against its limits, and the client for having left.
 priv const QUIET_SLICE_MS: u64 = 1000
 
-/// What a call asks a provider for.
+/// What a call asks a provider for. The body is in [[Call]].
 pub enum Job {
     Chat { request: ChatRequest },
-    Embed { body: Vec<u8>, model: str },
-    Pass { method: http.Method, target: str, headers: Vec<(str, str)>, body: Vec<u8>, kind: Kind },
+    Embed { model: str },
+    Pass { method: http.Method, target: str, headers: Vec<(str, str)>, kind: Kind },
 }
 
 priv fn Job.fits(j: Job, d: Deployment) -> bool {
@@ -114,27 +114,27 @@ pub fn Gateway.run(gw: Gateway, mut conn: Conn, mut call: Call, job: Job, chain:
 priv fn attempt(gw: Gateway, mut conn: Conn, mut call: Call, job: Job, d: Deployment) needs { Io } fails { Failure } {
     match job {
         .Chat { request } => {
-            let up = try { build_chat(d.target, request)? } catch { BadRequest { message } => fail fault(400, .BadRequest, message) }
+            let up = try { build_chat(d.target, request, call.body)? } catch { BadRequest { message } => fail fault(400, .BadRequest, message) }
             if up.dropped.len() > 0 { set_header(mut call.headers, "X-Gateway-Dropped-Params", std.text.join(up.dropped, ",")) }
             let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
             if d.target.kind is .Anthropic && request.format is .Anthropic && !request.beta.is_empty() { headers.push(("anthropic-beta", request.beta.clone())) }
             let s = open(d, .Post, "${d.target.base_url}${up.path}", headers, up.body)?
             defer http.HttpStream.close(move s)
             check_status(mut call, mut s, d)?
-            if request.stream { stream_chat(gw, mut conn, mut call, request.without_body(), d, mut s)? } else { whole_chat(gw, mut conn, mut call, request, d, mut s)? }
+            if request.stream { stream_chat(gw, mut conn, mut call, request, d, mut s)? } else { whole_chat(gw, mut conn, mut call, request, d, mut s)? }
         },
-        .Embed { body, model } => {
-            let up = try { build_embeddings(d.target, body)? } catch { BadRequest { message } => fail fault(400, .BadRequest, message) }
+        .Embed { model } => {
+            let up = try { build_embeddings(d.target, call.body)? } catch { BadRequest { message } => fail fault(400, .BadRequest, message) }
             let s = open(d, .Post, "${d.target.base_url}${up.path}", [("Content-Type", "application/json")], up.body)?
             defer http.HttpStream.close(move s)
             check_status(mut call, mut s, d)?
             let raw = read_all(gw, mut conn, mut s, d)?
-            let (out, usage) = try { read_embeddings(d.target.kind, raw, model, body.len())? } catch { BadRequest { message } => fail fault(502, .Unavailable, message) }
+            let (out, usage) = try { read_embeddings(d.target.kind, raw, model, call.body.len())? } catch { BadRequest { message } => fail fault(502, .Unavailable, message) }
             call.usage = .Some(usage)
             send_json(mut conn, mut call, out)?
         },
-        .Pass { method, target, headers, body, kind } => {
-            let s = open(d, method, target, headers, body)?
+        .Pass { method, target, headers, kind } => {
+            let s = open(d, method, target, headers, call.body)?
             defer http.HttpStream.close(move s)
             check_status(mut call, mut s, d)?
             copy_answer(gw, mut conn, mut call, kind, d, mut s)?
@@ -319,11 +319,11 @@ priv fn stream_chat(gw: Gateway, mut conn: Conn, mut call: Call, r: ChatRequest,
                 .ToolArgs { args, .. } => call.output_estimate += tokens_of_bytes(args.len()),
                 .ToolStart { .. } | .Finished { .. } => (),
             }
-            if !call.committed { start_events(mut conn, mut call)? }
+            if !call.committed { start_events(gw, mut conn, mut call)? }
             encoder.write(steps[i], mut out)
         }
         if decoder.is_done() {
-            if !call.committed { start_events(mut conn, mut call)? }
+            if !call.committed { start_events(gw, mut conn, mut call)? }
             encoder.close(mut out)
             if !conn.write_piece(out.view_of()) || !conn.end_stream() { fail client_left() }
             return
@@ -333,13 +333,14 @@ priv fn stream_chat(gw: Gateway, mut conn: Conn, mut call: Call, r: ChatRequest,
 }
 
 /// Commits to this answer: from here on nothing can be tried again.
-priv fn start_events(mut conn: Conn, mut call: Call) needs { Io } fails { Failure } {
+priv fn start_events(gw: Gateway, mut conn: Conn, mut call: Call) needs { Io } fails { Failure } {
     set_header(mut call.headers, "Content-Type", "text/event-stream")
     set_header(mut call.headers, "Cache-Control", "no-cache")
     set_header(mut call.headers, "X-Accel-Buffering", "no")
     call.committed = true
     call.first_byte = std.sys.Clock.now()
     if !conn.start_stream(200, call.headers) { call.cut_short = true; fail client_left() }
+    gw.drop_body(mut call)
 }
 
 // Passthrough
@@ -376,6 +377,7 @@ priv fn copy_answer(gw: Gateway, mut conn: Conn, mut call: Call, kind: Kind, d: 
     call.committed = true
     call.first_byte = std.sys.Clock.now()
     if !conn.start_stream(s.status(), headers) { fail client_left() }
+    gw.drop_body(mut call)
     let parser = http.SseParser.new()
     let readable = true
     let kept = std.bytes.Bytes.new()
