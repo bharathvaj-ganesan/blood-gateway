@@ -8,6 +8,12 @@ It is written in [Blood](https://github.com/anomalyco/blood).
 > **Blood is pre-alpha and its TLS library has not been audited.** Treat this as an experiment. Do
 > not put it in front of keys or traffic that you cannot afford to lose.
 
+## Why I built this
+
+I wanted a personal AI gateway that works with the AI tools I already use, and that I can share with my
+family. Each person or tool gets its own key, so I can see who uses what and what it costs. I can also
+lock usage down: set a monthly budget, choose which models a key may use, or revoke it.
+
 ## Run it
 
 You need Blood 0.0.25 and clang.
