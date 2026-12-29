@@ -1,1 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="blood-gateway"><path fill="#D2301C" fill-rule="evenodd" d="M28 116a100 100 0 0 1 200 0V224a16 16 0 0 1-16 16H44a16 16 0 0 1-16-16ZM128 70C128 70 78 124 78 160a50 50 0 0 0 100 0C178 124 128 70 128 70Z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="blood-gateway"><path fill="#D2301C" d="M128 8C156 52 216 100 216 160A88 88 0 0 1 160 241.98V170A32 32 0 0 0 96 170V241.98A88 88 0 0 1 40 160C40 100 100 52 128 8Z"/></svg>
