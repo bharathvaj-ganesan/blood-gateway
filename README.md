@@ -9,8 +9,6 @@ A 6.4 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-com
 -->
 ![Video coming soon](docs/film.png)
 
-> **This is an experiment.** Blood is pre-alpha and its TLS library has not been audited. Don't use it with keys or traffic that you can't afford to lose.
-
 ## Why I built this
 
 I wanted a personal AI gateway that works with the AI tools I already use, and that I can share with my family. Each person or tool gets its own key, so I can see who uses what and what it costs. I can also set a monthly budget, choose which models a key may use, or revoke it.
