@@ -61,6 +61,12 @@ A model is a route, a configured name, or `provider/model`.
 - **Request log** in SQLite: who, which model, tokens, cost, timing, and each failed attempt. Prompts
   and answers are never stored.
 
+## Architecture
+
+![Apps connect to an acceptor, which puts connections in a waiting line for a pool of worker threads. A worker checks the key, finds the route, checks limits, picks a deployment, then calls the provider and streams the answer back, using only state in memory. When a call ends it is priced and queued, and a keeper task writes it to SQLite in batches.](docs/architecture.png)
+
+Red is the path of a request. It works from memory and never waits for SQLite.
+
 ## Configuration
 
 It runs without any. The four built-in providers switch on when their environment variable is set.
