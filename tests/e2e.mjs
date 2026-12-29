@@ -21,7 +21,7 @@ const until = async (what, check, ms = 5000) => {
 // The mock provider. The model name says how it behaves.
 const seen = [];
 const hits = {};
-let aborted = 0;
+let aborted = 0, flooded = 0;
 const chunk = (text, finish = null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "real", choices: [{ index: 0, delta: text ? { content: text } : {}, finish_reason: finish }] })}\n\n`;
 const usageChunk = `data: {"id":"x","model":"real","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4}}\n\n`;
 const mock = http.createServer((req, res) => {
@@ -42,6 +42,14 @@ const mock = http.createServer((req, res) => {
     if (model === "wrong") return send(400, { error: { message: "no such parameter: foo" } });
     if (model === "redirect") { res.writeHead(302, { location: "http://169.254.169.254/" }); return res.end(); }
     if (model === "slow-start") await sleep(2500);
+    if (model === "stuck") { res.on("close", () => aborted++); return; }
+    if (model === "flood") {
+      // 40 MB, no faster than it is read.
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      for (let n = 0; n < 1280 && !res.destroyed; n++) { if (!res.write(chunk("x".repeat(32768)))) await new Promise(r => { const go = () => { res.off("drain", go); res.off("close", go); r(); }; res.on("drain", go); res.on("close", go); }); flooded++; }
+      res.write(chunk("", "stop"));
+      return res.end("data: [DONE]\n\n");
+    }
     if (req.url.includes("count_tokens")) return send(200, { input_tokens: 77 });
     if (req.url.includes("/embeddings")) return send(200, { object: "list", model: "real", data: [{ embedding: [0.25] }], usage: { prompt_tokens: 3, total_tokens: 3 } });
     if (req.url.includes(":streamGenerateContent")) {
@@ -86,7 +94,7 @@ const MOCK = `http://127.0.0.1:${mock.address().port}`;
 const freePort = () => new Promise(r => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 const PORT = await freePort();
 const URL_ = `http://127.0.0.1:${PORT}`;
-const env = { PATH: process.env.PATH, GATEWAY_ADDR: `127.0.0.1:${PORT}`, GATEWAY_DB: join(dir, "test.db"), GATEWAY_PRICES: "off", MOCK_KEY: "sk-mock", GATEWAY_WORKERS: "128" };
+const env = { PATH: process.env.PATH, GATEWAY_ADDR: `127.0.0.1:${PORT}`, GATEWAY_DB: join(dir, "test.db"), GATEWAY_PRICES: "off", MOCK_KEY: "sk-mock", GATEWAY_WORKERS: "4" };
 const cli = (...args) => execFileSync(BIN, args, { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
 const provider = (name, kind, base, more = {}) => ({ name, kind, base_url: MOCK + base, keys: ["env:MOCK_KEY"], allow_private: true, ...more });
@@ -246,6 +254,59 @@ const tests = {
       await until("the provider to be let go", () => aborted > before, 4000);
       assert.equal((await rowOf(r.headers.get("x-gateway-request-id"))).status, 499);
     }
+  },
+  async "a client that leaves before the provider answers is noticed"() {
+    for (const stream of [true, false]) {
+      const before = aborted, asked = hits.stuck ?? 0;
+      const stop = new AbortController();
+      const gone = fetch(URL_ + "/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { authorization: "Bearer " + KEY }, body: JSON.stringify(ask("oai/stuck", { stream })) })
+        .then(async r => `${r.status} ${await r.text()}`, () => "left");
+      await until("the provider to be asked", () => (hits.stuck ?? 0) > asked);
+      stop.abort();
+      assert.equal(await gone, "left");
+      await until("the provider to be let go", () => aborted > before, 4000);
+    }
+  },
+  async "waiting requests hold no threads"() {
+    // Far more than the 4 workers and the 4 loops.
+    const from = Date.now();
+    const streams = Array.from({ length: 300 }, () => post("/v1/chat/completions", ask("oai/long", { stream: true })).then(r => r.text()));
+    await sleep(700);
+    const quick = Date.now();
+    assert.equal((await post("/v1/chat/completions", ask("oai/ok"))).status, 200);
+    assert.ok(Date.now() - quick < 500, `another request took ${Date.now() - quick} ms`);
+    for (const text of await Promise.all(streams)) assert.match(text, /"t0"[\s\S]*"t29"[\s\S]*\[DONE\]/);
+    assert.ok(Date.now() - from < 6000, `the streams took ${Date.now() - from} ms`);
+  },
+  async "a client that stops reading holds up only itself"() {
+    const body = JSON.stringify(ask("oai/flood", { stream: true }));
+    let got = 0, tail = "";
+    const s = net.connect(PORT, "127.0.0.1", () => s.write(`POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer ${KEY}\r\nContent-Length: ${body.length}\r\n\r\n${body}`));
+    s.pause();
+    const ended = new Promise((ok, no) => { s.on("end", ok); s.on("error", no); });
+    await sleep(1500);
+    const stuck = flooded;
+    assert.ok(stuck > 0 && stuck < 640, `${stuck} of 1280 pieces were read for a client that takes none`);
+    for (let i = 0; i < 8; i++) assert.match(await (await post("/v1/chat/completions", ask("oai/ok", { stream: true }))).text(), /\[DONE\]/);
+    assert.ok(flooded - stuck < 64, "the provider is still read");
+    s.on("data", d => { got += d.length; tail = (tail + d.toString("latin1")).slice(-200); });
+    s.resume();
+    await ended;
+    assert.ok(got > 1280 * 32768, `only ${got} bytes came`);
+    assert.match(tail, /\[DONE\]\n\n\r\n0\r\n\r\n$/);
+  },
+  async "connections beyond the limit are told to come back"() {
+    const port = await freePort();
+    const small = spawn(BIN, ["serve"], { env: { ...env, GATEWAY_ADDR: `127.0.0.1:${port}`, GATEWAY_CONNECTIONS: "3" }, stdio: "ignore" });
+    const over = new Promise(r => small.on("exit", r));
+    try {
+      const ping = () => new Promise(ok => { const s = net.connect(port, "127.0.0.1", () => s.write("GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")); let got = ""; s.on("data", d => got += d); s.on("close", () => ok(got)); s.on("error", () => ok(got)); });
+      await until("the small server", async () => (await ping()).includes("200 OK"));
+      const held = Array.from({ length: 3 }, () => net.connect(port, "127.0.0.1"));
+      await until("a refusal", async () => (await ping()).includes("503 Service Unavailable"));
+      for (const s of held) s.destroy();
+      await until("room again", async () => (await ping()).includes("200 OK"));
+    } finally { small.kill("SIGTERM"); assert.equal(await over, 0); }
   },
   async "limits, budgets and model lists"() {
     const slow = cli("keys", "create", "slow", "--rpm", "2");

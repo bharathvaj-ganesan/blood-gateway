@@ -22,7 +22,9 @@ Environment:
   GATEWAY_ADDR         address to listen on (default 127.0.0.1:8080)
   GATEWAY_DB           database file (default blood-gateway.db)
   GATEWAY_ADMIN_TOKEN  protects /backstage/; needed unless listening on this machine only
-  GATEWAY_WORKERS      requests served at the same time, 4 to 240 (default 128)
+  GATEWAY_CONNECTIONS  client connections open at the same time (default 4000,
+                       or fewer when this process may not open enough files)
+  GATEWAY_WORKERS      threads for the short parts of requests, 4 to 240 (default 64)
   GATEWAY_PRICES       "off" stops fetching list prices from models.dev
   OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY
 "#
@@ -147,6 +149,24 @@ priv fn read_flags(args: Vec<str>) -> KeyRequest fails { Complaint } {
     q
 }
 
+/// A connection needs a file of its own and one for the provider.
+priv const FILES_EACH: u64 = 2
+/// Files the gateway needs for itself, such as the database and the event queues.
+priv const SPARE_FILES: u64 = 50
+
+/// How many more files this process can open, up to `most`. Asking the system for its limit takes
+/// a C call, which this package may not make, so this tries it.
+priv fn openable(most: u64) -> u64 needs { std.sys.Fs } {
+    let held = Vec.new_linear<std.os.Fd>()
+    while held.len_linear() < most {
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Fs.open("/dev/null", .Read)?) } catch { _ => .None }
+        if move next is .Some(fd) { held.push_linear(move fd) } else { break }
+    }
+    let n = held.len_linear()
+    Vec.drain_with(move held) { move fd => std.sys.Fs.close(move fd) ?? () }
+    n
+}
+
 priv fn run_server(env: Vec<(str, str)>, path: str)
     needs { Io, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { Complaint, ConfigError, std.sys.IoError, bsqlite.Error } {
@@ -155,8 +175,21 @@ priv fn run_server(env: Vec<(str, str)>, path: str)
         std.Malformed { .. } => fail complain("GATEWAY_ADDR must be an address and port such as 0.0.0.0:8080"),
     }
     let asked = env_value(env, "GATEWAY_WORKERS")
-    let workers = if asked.is_empty() { 128 } else { whole("GATEWAY_WORKERS", asked)? }
+    let workers = if asked.is_empty() { 64 } else { whole("GATEWAY_WORKERS", asked)? }
     if workers < 4 || workers > 240 { fail complain("GATEWAY_WORKERS must be from 4 to 240") }
+
+    let wanted = env_value(env, "GATEWAY_CONNECTIONS")
+    let connections = if wanted.is_empty() { 4000 } else { whole("GATEWAY_CONNECTIONS", wanted)? }
+    if connections < 1 || connections > 100_000 { fail complain("GATEWAY_CONNECTIONS must be from 1 to 100000") }
+    // Without this, a gateway out of files would blame its providers and lose log rows.
+    let files = openable(connections * FILES_EACH + SPARE_FILES)
+    let room = files.saturating_sub(SPARE_FILES) / FILES_EACH
+    if room < 1 { fail complain("this process may open only $files more files, which is too few; raise the limit with: ulimit -n 10000") }
+    if room < connections {
+        if !wanted.is_empty() { fail complain("GATEWAY_CONNECTIONS=$connections needs more open files than this process may have, which is enough for $room; raise the limit with: ulimit -n ${connections * FILES_EACH + 2 * SPARE_FILES}") }
+        std.sys.Stdio.eprintln("at most $room connections at the same time, because this process may open only $files more files; to raise that: ulimit -n 10000")
+        connections = room
+    }
 
     let db = open_store(path)?
     let (snapshot, live, prices) = try { load_state(mut db, env)? } catch { e => {
@@ -168,7 +201,7 @@ priv fn run_server(env: Vec<(str, str)>, path: str)
     std.sys.Stdio.eprintln(if ready.len() > 0 { "providers: ${std.text.join(ready, ", ")}" } else { "no provider has a key yet; set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY" })
     if snapshot.keys.len() == 0 { std.sys.Stdio.eprintln("no client keys yet; make one with: blood-gateway keys create NAME") }
     let options = Options {
-        addr, db_path: path.clone(), admin_token: env_value(env, "GATEWAY_ADMIN_TOKEN"), env: env.clone(), workers,
+        addr, db_path: path.clone(), admin_token: env_value(env, "GATEWAY_ADMIN_TOKEN"), env: env.clone(), workers, connections,
         catalog: env_value(env, "GATEWAY_PRICES") != "off",
     }
     let gw = Gateway.new(move options, move snapshot, move live, move prices, move db)
