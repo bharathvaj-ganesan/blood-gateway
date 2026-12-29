@@ -158,8 +158,11 @@ priv fn admin_api(gw: Gateway, r: Request, path: str, body: [u8]) -> (u16, str) 
 
 /// Puts the keys and configuration in the database into use.
 pub fn Gateway.reload(gw: Gateway) needs { std.sys.Fs } fails { ConfigError, bsqlite.Error } {
-    let (revision, text, keys): (str, str, Vec<ApiKey>) = gw.db.with { mut db => (read_meta(mut db, "revision")?, read_meta(mut db, "config")?, read_keys(mut db)?) }
+    let (revision, text, keys, stored): (str, str, Vec<ApiKey>, Vec<StoredKey>) = gw.db.with { mut db =>
+        (read_meta(mut db, "revision")?, read_meta(mut db, "config")?, read_keys(mut db)?, read_provider_keys(mut db)?)
+    }
     let config = Config.parse(text, gw.options.env)?
+    config.add_stored(stored, gw.options.secret_key)
     gw.snapshot.with { mut s => s = Snapshot { config, keys, revision } }
 }
 

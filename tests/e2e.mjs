@@ -1,7 +1,7 @@
 // End-to-end tests: the real binary against a mock provider. Needs Node 20 or later, no packages.
 //   node tests/e2e.mjs ./blood_gateway
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -501,6 +501,68 @@ const tests = {
       assert.match(await (await get("login?done=signed-out")).text(), /You are signed out/);
       assert.equal((await get("keys", { cookie })).status, 303);
     } finally { other.kill("SIGTERM"); }
+  },
+  async "only a signed-in admin adds provider keys, and they stay secret"() {
+    const port = await freePort();
+    const base = `http://127.0.0.1:${port}/backstage/`;
+    const pasted = "sk-pasted-in-the-panel-9876";
+    const own = { PATH: process.env.PATH, GATEWAY_ADDR: `127.0.0.1:${port}`, GATEWAY_DB: join(dir, "vault.db"), GATEWAY_PRICES: "off", GATEWAY_ADMIN_TOKEN: "open sesame", GATEWAY_SECRET_KEY: "0123456789abcdef0123456789abcdef", GATEWAY_WORKERS: "8" };
+    let other, cookie = "";
+    const boot = async more => {
+      if (other) { const gone = new Promise(r => other.on("exit", r)); other.kill("SIGTERM"); await gone; }
+      other = spawn(BIN, ["serve"], { env: { ...own, ...more }, stdio: "ignore" });
+      await until("the server", () => fetch(base + "panel.css").then(r => r.ok, () => false));
+      cookie = (await send("login", { token: "open sesame" })).headers.get("set-cookie").split(";")[0];
+    };
+    const send = (path, form, headers = { cookie }) => fetch(base + path, { method: "POST", redirect: "manual", headers: { "sec-fetch-site": "same-origin", ...headers }, body: new URLSearchParams(form) });
+    const page = async path => plain(await fetch(base + path, { headers: { cookie } }));
+    const api = (method, path, body) => fetch(base + "api/" + path, { method, headers: { authorization: "Bearer open sesame" }, body });
+    const openai = { name: "openai", kind: "openai_compatible", base_url: MOCK + "/v1", keys: "OPENAI_API_KEY", allow_private: "1" };
+    try {
+      await boot({});
+      const client = (await (await api("POST", "keys", JSON.stringify({ name: "app" }))).json()).key;
+      const chat = () => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", headers: { authorization: "Bearer " + client }, body: JSON.stringify(ask("openai/ok")) });
+      // Neither a stranger nor someone with a gateway key gets to add one.
+      for (const headers of [{}, { cookie: "bgw_session=guess" }, { authorization: "Bearer " + client }]) assert.equal((await send("providers/save", { ...openai, api_key: pasted }, headers)).status, 401);
+      assert.equal((await chat()).status, 503);
+      for (const wrong of ["two words here", "short", "x".repeat(1001)]) {
+        const r = await send("providers/save", { ...openai, api_key: wrong });
+        assert.equal(r.status, 400, wrong);
+        assert.ok(!(await r.text()).includes(`value="${wrong}"`));
+      }
+      assert.equal((await send("providers/save", { ...openai, api_key: pasted })).status, 303);
+      assert.equal((await chat()).status, 200);
+      assert.equal(seen.at(-1).headers.authorization, "Bearer " + pasted);
+      assert.equal((await send("providers/save", { ...openai, api_key: pasted })).status, 400, "the same key twice");
+      // Saving without a key keeps the one that is there.
+      assert.equal((await send("providers/save", openai)).status, 303);
+      assert.equal((await chat()).status, 200);
+      assert.match(await page("providers"), /ends in 9876/);
+      for (const text of [await page("providers"), await page("providers/edit?name=openai"), await page("settings"), await (await api("GET", "config")).text(), execFileSync(BIN, ["config", "export"], { env: own, encoding: "utf8" })]) assert.ok(!text.includes(pasted));
+      for (const f of readdirSync(dir).filter(f => f.startsWith("vault.db"))) assert.ok(!readFileSync(join(dir, f)).includes(pasted), f + " holds the key as it is");
+      await boot({});
+      assert.equal((await chat()).status, 200, "the key is lost after a restart");
+      await boot({ GATEWAY_SECRET_KEY: "another-secret-another-secret-12" });
+      assert.equal((await chat()).status, 503);
+      assert.match(await page("providers"), /no key/);
+      await boot({ GATEWAY_SECRET_KEY: "" });
+      assert.equal((await send("providers/save", { ...openai, api_key: "sk-another-key" })).status, 400);
+      await boot({});
+      const id = /name="id" value="([^"]+)"/.exec(await page("providers/edit?name=openai"))[1];
+      assert.equal((await send("providers/keys/remove", { id }, {})).status, 401);
+      assert.equal((await send("providers/keys/remove", { id })).status, 303);
+      assert.equal((await chat()).status, 503);
+      // The keys of a provider go with it.
+      assert.equal((await send("providers/save", { ...openai, api_key: pasted })).status, 303);
+      assert.equal((await send("providers/remove", { name: "openai" })).status, 303);
+      assert.equal((await send("providers/save", openai)).status, 303);
+      assert.equal((await chat()).status, 503);
+    } finally { other?.kill("SIGTERM"); }
+    // The open panel of a gateway without a token has no admin, so nobody can add keys there.
+    const r = await submit("providers/save", { fresh: "1", name: "vault", kind: "openai_compatible", base_url: "https://x.example/v1", api_key: pasted });
+    assert.equal(r.status, 400);
+    assert.match(await r.text(), /Only an admin can add keys/);
+    assert.throws(() => execFileSync(BIN, ["serve"], { env: { ...own, GATEWAY_SECRET_KEY: "short" }, stdio: "pipe", timeout: 5000 }), e => /at least 32/.test(e.stderr));
   },
   async "without a token there is nothing to sign in to"() {
     const r = await fetch(URL_ + "/backstage/login", { redirect: "manual" });

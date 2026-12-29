@@ -1,0 +1,46 @@
+namespace blood_gateway
+
+test "a provider key opens only with its secret, id and provider" {
+    provide { std.sys.Host } {
+        let secret = "0123456789abcdef0123456789abcdef"
+        let plain = "sk-proj-a-long-enough-key-1234"
+        let k = seal_key(secret, "openai", plain, "2026-12-29T00:00:00Z")?
+        assert k.hint == "1234" && !k.sealed.contains(std.enc.hex_str(plain))
+        assert k.open(secret)? == plain
+        assert seal_key(secret, "openai", plain, "")?.sealed != k.sealed
+        assert seal_key(secret, "openai", "short-key", "")?.hint == ""
+        let moved = k.clone()
+        moved.provider = "evil"
+        let renamed = k.clone()
+        renamed.id = "x"
+        let cut = k.clone()
+        cut.sealed = "00"
+        let odd = k.clone()
+        odd.sealed = "zz${k.sealed}"
+        for wrong in [moved, renamed, cut, odd] { assert !opens(wrong, secret) }
+        assert !opens(k, "0123456789abcdef0123456789abcdeX") && !opens(k, "")
+    }
+}
+
+priv fn opens(k: StoredKey, secret: str) -> bool { try { let _ = k.open(secret)?; true } catch { Unreadable {} => false } }
+
+test "stored keys come after those from the environment" {
+    provide { std.sys.Host } {
+        let secret = "0123456789abcdef0123456789abcdef"
+        let stored: Vec<StoredKey> = [seal_key(secret, "openai", "sk-stored-1", "")?, seal_key(secret, "nobody", "sk-stored-2", "")?]
+        let both = Config.parse("", [("OPENAI_API_KEY", "sk-env")])?
+        both.add_stored(stored, secret)
+        let i = both.provider_index("openai") ?? 99
+        assert both.providers[i].keys.len() == 2 && both.providers[i].keys[1].secret == "sk-stored-1" && both.providers[i].keys[1].id == "openai#2"
+        let alone = Config.parse("", [])?
+        alone.add_stored(stored, secret)
+        assert alone.providers[i].problem == "" && alone.providers[i].keys.len() == 1
+        let lost = Config.parse("", [])?
+        lost.add_stored(stored, "")
+        assert lost.providers[i].problem.contains("GATEWAY_SECRET_KEY") && lost.providers[i].keys.is_empty()
+        // A server that took no key must not be asked without one once it has a key that cannot be read.
+        let local = Config.parse("{\"providers\":[{\"name\":\"nobody\",\"kind\":\"openai_compatible\",\"base_url\":\"https://x.example\"}]}", [])?
+        local.add_stored(stored, "")
+        assert local.providers[0].keys.is_empty() && !local.providers[0].problem.is_empty()
+    }
+}

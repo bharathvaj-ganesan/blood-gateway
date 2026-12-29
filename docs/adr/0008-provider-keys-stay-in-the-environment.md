@@ -1,6 +1,6 @@
 # 0008. Provider keys stay in the environment
 
-- Status: Accepted
+- Status: Superseded by [0014](0014-an-admin-may-add-provider-keys-in-the-panel.md)
 - Date: 2026-12-29
 
 ## Problem

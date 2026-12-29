@@ -11,11 +11,12 @@ Each file here records one decision: what the problem was, what was chosen, what
 | [0005](0005-gateway-keys-are-stored-as-hashes.md) | Store only a hash of each gateway key | Accepted |
 | [0006](0006-retry-only-before-the-answer-starts.md) | Retry only before the answer starts | Accepted |
 | [0007](0007-hold-budget-for-running-requests.md) | Hold tokens and budget while a request runs | Accepted |
-| [0008](0008-provider-keys-stay-in-the-environment.md) | Provider keys stay in the environment | Accepted |
+| [0008](0008-provider-keys-stay-in-the-environment.md) | Provider keys stay in the environment | Superseded by 0014 |
 | [0009](0009-where-prices-come-from.md) | Price from the provider, then the configuration, then models.dev | Accepted |
 | [0010](0010-never-store-prompts-or-answers.md) | Never store prompts or answers | Accepted |
 | [0011](0011-admin-page-on-the-same-port.md) | The admin page shares the port and has one token | Accepted |
 | [0012](0012-a-panel-written-on-the-server.md) | The admin panel is written on the server, in Blood | Accepted |
+| [0014](0014-an-admin-may-add-provider-keys-in-the-panel.md) | An admin may add provider keys in the panel | Accepted |
 
 0002 to 0011 were written on 2026-12-29 from the finished code. Their alternatives are the realistic other options, not notes from the time.
 

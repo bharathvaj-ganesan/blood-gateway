@@ -42,6 +42,10 @@ priv fn remove_entry(gw: Gateway, section: str, form: Form) -> Answer needs { st
     let (revision, text) = gw.config_text()?
     let changed = if section == "routes" { set_route(text, name, .None)? } else { set_list_entry(text, section, name, .None)? }
     gw.save_config(revision, pretty(changed))?
+    if section == "providers" {
+        gw.db.with { mut db => delete_provider_keys(mut db, name)? }
+        gw.reload()?
+    }
     .Go { to: link("/$section", [("done", "removed")]) }
 }
 
@@ -68,6 +72,42 @@ priv fn check_fresh(form: Form, taken: bool) fails { BadRequest } {
 }
 
 // Providers
+
+/// Why provider keys cannot be added or removed in the panel, or `""`. Whoever gets this far with an
+/// admin token set has signed in with it. Without one, anybody on this machine may open the panel,
+/// and that is not enough for a key that spends money.
+priv fn keys_closed(gw: Gateway) -> str {
+    if gw.options.admin_token.is_empty() { return "Only an admin can add keys. Start the gateway with GATEWAY_ADMIN_TOKEN and sign in with it." }
+    if gw.options.secret_key.is_empty() { return "Start the gateway with GATEWAY_SECRET_KEY to add keys here. They are encrypted with it. Make one with: openssl rand -base64 32" }
+    ""
+}
+
+priv fn Gateway.stored_keys(gw: Gateway, provider: str) -> Vec<StoredKey> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all: Vec<StoredKey> = gw.db.with { mut db => read_provider_keys(mut db)? }
+    [k.clone() for k in all if k.provider == provider]
+}
+
+priv fn key_ending(k: StoredKey) -> str { if k.hint.is_empty() { "added here" } else { "ends in ${k.hint}" } }
+
+/// Checks a pasted key before anything is saved.
+priv fn check_new_key(gw: Gateway, provider: str, plain: str) fails { BadRequest } {
+    let closed = keys_closed(gw)
+    if !closed.is_empty() { fail BadRequest { message: closed } }
+    check_provider_key(plain)?
+    let c = gw.config()
+    if c.provider_index(provider) is .Some(i) {
+        for k in c.providers[i].keys { if k.secret == plain { fail BadRequest { message: "This provider has that key already." } } }
+    }
+}
+
+priv fn remove_provider_key(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+    // A key that can no longer be opened can still be removed, so only the token matters here.
+    if gw.options.admin_token.is_empty() { fail BadRequest { message: keys_closed(gw) } }
+    let found: bool = gw.db.with { mut db => delete_provider_key(mut db, form.text("id"))? }
+    if !found { fail BadRequest { message: "There is no such key." } }
+    gw.reload()?
+    .Go { to: link("/providers", [("done", "removed")]) }
+}
 
 priv fn kind_name(k: Kind) -> str { match k { .OpenAi => "OpenAI-compatible", .Anthropic => "Anthropic", .Gemini => "Gemini" } }
 
@@ -100,22 +140,26 @@ priv fn providers_page(gw: Gateway, r: Request, result: html.Html) -> Answer nee
         let entry = list_entry(text, "providers", name)?
         let listed = !entry.is_empty()
         let variables: Vec<html.Html> = []
+        let stored = gw.stored_keys(name)?
+        for k in stored { variables.push(html"<div>API key<small>${key_ending(k)}</small></div>") }
         for line in key_lines(entry, name)?.lines() {
             let variable = line[0..line.find(" ") ?? line.len()].clone()
+            // A variable that is missing is no news while there is a key.
+            if env_value(gw.options.env, variable).is_empty() && !stored.is_empty() { continue }
             variables.push(if env_value(gw.options.env, variable).is_empty() { html"<div><code>$variable</code><small>not set</small></div>" } else { html"<div><code>$variable</code></div>" })
         }
         let shown_keys = if variables.is_empty() { html"<span class='dim'>needs none</span>" } else { html.Html.concat(variables) }
         let ready = c.providers[i].problem.is_empty()
         let state = if ready { pill("good", "ready") } else if listed { pill("bad", "no key") } else { pill("", "not set up") }
         let check = if ready { html"<form method='post' action='/backstage/providers/check'>${hidden("name", name)}<button class='button'>Check</button></form>" } else { html.Html.empty() }
-        let question = "$name goes away, unless it is one of the built-in providers. Those return to their defaults."
-        rows = html.Html.concat([rows, html"<tr><td>$name${if listed { html.Html.empty() } else { html"<small>built in</small>" }}</td><td>$state</td><td>${kind_name(c.providers[i].kind)}</td><td class='wrap mono'>${c.providers[i].base_url}</td><td>$shown_keys</td><td><div class='row-actions'>$check${row_buttons("/providers", name, "Edit", listed, question)}</div></td></tr>"])
+        let question = "$name goes away, unless it is one of the built-in providers. Those return to their defaults. API keys added here are deleted."
+        rows = html.Html.concat([rows, html"<tr><td>$name${if listed { html.Html.empty() } else { html"<small>built in</small>" }}</td><td>$state</td><td>${kind_name(c.providers[i].kind)}</td><td class='wrap mono'>${c.providers[i].base_url}</td><td>$shown_keys</td><td><div class='row-actions'>$check${row_buttons("/providers", name, if ready { "Edit" } else { "Add a key" }, listed, question)}</div></td></tr>"])
     }
     let list = if c.providers.is_empty() { empty_card("No providers", "The built-in ones are turned off in the settings.", html.Html.empty()) } else {
         table("Providers", [("Name", ""), ("State", ""), ("API", ""), ("Address", ""), ("Keys", ""), ("", "")], rows)
     }
     shown("Providers", "/providers", html"""
-        ${heading("Providers", "Where requests go. Provider keys stay in environment variables; the gateway keeps only the variables' names.", button_link("Add a provider", link("/providers/edit", [])))}
+        ${heading("Providers", "Where requests go, and the keys they are paid with.", button_link("Add a provider", link("/providers/edit", [])))}
         ${done_notice(query_value(r.query, "done"))}$result$list
         """)
 }
@@ -124,37 +168,56 @@ priv struct ProviderForm { name: str = "", kind: str = "openai_compatible", base
 
 priv fn edit_provider_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
     let name = query_value(r.query, "name")
-    if name.is_empty() { return provider_form_page(ProviderForm {}, "") }
+    if name.is_empty() { return provider_form_page(gw, ProviderForm {}, "")? }
     let (_, text) = gw.config_text()?
     let c = gw.config()
     let i = c.provider_index(name) ?? fail BadRequest { message: "There is no provider called ${quoted(name)}." }
-    provider_form_page(ProviderForm {
+    provider_form_page(gw, ProviderForm {
         name: name.clone(), kind: c.providers[i].kind.text(), base_url: c.providers[i].base_url.clone(), keys: key_lines(list_entry(text, "providers", name)?, name)?,
         allow_private: c.providers[i].allow_private, fresh: false,
-    }, "")
+    }, "")?
 }
 
-priv fn provider_form_page(p: ProviderForm, wrong: str) -> Answer {
+/// The field for a key, or why there is none.
+priv fn api_key_field(gw: Gateway, more: bool) -> html.Html {
+    let closed = keys_closed(gw)
+    if !closed.is_empty() { return html"<div class='field'><span>API key</span>${hint_text(closed)}</div>" }
+    html"""
+        <label class="field" for="api-key"><span>${if more { "Add another API key" } else { "API key" }}</span></label>
+        <div class="secret"><input id="api-key" name="api_key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none" maxlength="1000"><button type="button" data-reveal="api-key" aria-pressed="false">Show</button>
+        <small>Stored encrypted, and never shown again. ${if more { "Requests are spread over all keys. Leave it empty to add none." } else { "" }}</small></div>
+        """
+}
+
+priv fn provider_form_page(gw: Gateway, p: ProviderForm, wrong: str) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
     let title = if p.fresh { "Add a provider" } else { "Edit ${p.name}" }
+    let stored: Vec<StoredKey> = if p.fresh { [] } else { gw.stored_keys(p.name)? }
+    let rows = html.each(stored) { k =>
+        html"<tr><td>${key_ending(k)}</td><td class='dim'>${k.created[0..std.num.min(k.created.len(), 10)]}</td><td><div class='row-actions'>${careful_button("Remove", "Requests stop using this key at once.", link("/providers/keys/remove", []), hidden("id", k.id))}</div></td></tr>"
+    }
+    let list = if stored.is_empty() { html.Html.empty() } else { html"<section class='block'><h2>API keys added here</h2>${table("API keys", [("Key", ""), ("Added", ""), ("", "")], rows)}</section>" }
     let main = html"""
         ${heading(title, "Anything that speaks OpenAI's, Anthropic's or Gemini's API.", html.Html.empty())}${notice("bad", wrong)}
         <form class="card" method="post" action="/backstage/providers/save">
         ${name_field(p.name, p.fresh, "The first part of model names, as in groq/llama-3.3-70b.")}
         <label class="field"><span>API</span>${select("kind", "API", [("openai_compatible", "OpenAI-compatible"), ("anthropic", "Anthropic"), ("gemini", "Gemini")], p.kind)}</label>
         ${field("Address", "base_url", p.base_url, .Url, "Such as https://api.groq.com/openai/v1.", html.Attrs.new().flag("required"))}
-        ${area_field("Environment variables with its keys", "keys", p.keys, 2, "One per line, such as GROQ_API_KEY. A number after the name gives it more requests than the others: GROQ_API_KEY_2 3. A new variable needs a restart. Empty for a server that takes no key.")}
+        ${api_key_field(gw, !stored.is_empty())}
+        ${area_field("Environment variables with keys", "keys", p.keys, 2, "Another way to give keys. One per line, such as GROQ_API_KEY. A number after the name gives it more requests than the others: GROQ_API_KEY_2 3. A new variable needs a restart. Empty for a server that takes no key.")}
         ${checkbox("Allow a private address", "allow_private", p.allow_private, "For a server on this machine or your network, and for plain http://.")}
-        ${form_buttons("/providers")}</form>
+        ${form_buttons("/providers")}</form>$list
         """
     .Page { status: form_status(wrong), title, here: "/providers", main }
 }
 
-priv fn save_provider(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn save_provider(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
     let (revision, text) = gw.config_text()?
     let name = form.text("name")
     let fresh = form.is_on("fresh")
     try {
         check_fresh(form, gw.config().provider_index(name).is_some())?
+        let plain = form.text("api_key")
+        if !plain.is_empty() { check_new_key(gw, name, plain)? }
         let entry = set_field(list_entry(text, "providers", name)?, "name", .Some(quoted(name)))?
         entry = set_field(entry, "kind", .Some(quoted(form.text("kind"))))?
         entry = set_field(entry, "base_url", text_or_none(form.text("base_url")))?
@@ -166,7 +229,7 @@ priv fn save_provider(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fa
                 let c = variable.byte(i)
                 // Provider keys have dashes and small letters. Pasted here, one would end up in the database.
                 if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (c >= 'a' && c <= 'z' && !variable.contains("-") && variable.len() < 40)) {
-                    fail BadRequest { message: "Write the name of an environment variable, such as GROQ_API_KEY, and not the key itself." }
+                    fail BadRequest { message: "Write the name of an environment variable, such as GROQ_API_KEY, and not the key itself. A key goes into the field API key." }
                 }
             }
             keys.push(if weight == 1 { source } else { "{\"ref\":$source,\"weight\":$weight}" })
@@ -174,10 +237,16 @@ priv fn save_provider(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fa
         entry = set_field(entry, "keys", if keys.is_empty() { .None } else { .Some("[${std.text.join(keys, ",")}]") })?
         entry = set_field(entry, "allow_private", yes(form.is_on("allow_private")))?
         gw.save_config(revision, pretty(set_list_entry(text, "providers", name, .Some(entry))?))?
+        if !plain.is_empty() {
+            let sealed = seal_key(gw.options.secret_key, name, plain, std.time.format_rfc3339(std.sys.Clock.wall()))?
+            gw.db.with { mut db => insert_provider_key(mut db, sealed)? }
+            gw.reload()?
+        }
     } catch {
-        ConfigError { message } | BadRequest { message } => return provider_form_page(ProviderForm {
+        // The key is not written back into the page, so it has to be pasted again.
+        ConfigError { message } | BadRequest { message } => return provider_form_page(gw, ProviderForm {
             name, kind: form.text("kind"), base_url: form.text("base_url"), keys: form.text("keys"), allow_private: form.is_on("allow_private"), fresh,
-        }, message),
+        }, message)?,
         e => fail e,
     }
     .Go { to: link("/providers", [("done", "saved")]) }

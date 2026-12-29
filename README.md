@@ -60,7 +60,8 @@ It runs without any. To add providers, model names, prices and fallbacks, start 
 ## Good to know
 
 - Prices come from the provider, your configuration or [models.dev](https://models.dev), in that order. A model without a price counts as $0, so budgets don't limit it.
-- Provider keys are read from environment variables. A key pasted into the configuration is refused.
+- Provider keys come from environment variables, or from an admin who adds them in the panel. For that, set `GATEWAY_ADMIN_TOKEN` and `GATEWAY_SECRET_KEY` (from `openssl rand -base64 32`). The gateway encrypts them with the second one, so keep it: without it they have to be added again.
+- A key pasted into the configuration is refused.
 - Private addresses and plain `http://` need `"allow_private": true` on that provider.
 
 ## How it works

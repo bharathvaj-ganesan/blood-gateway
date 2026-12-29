@@ -91,6 +91,7 @@ priv fn act(gw: Gateway, r: Request, path: str, form: Form) -> Answer needs { Io
     match path {
         "/providers/save" => save_provider(gw, form)?,
         "/providers/check" => check_provider(gw, r, form)?,
+        "/providers/keys/remove" => remove_provider_key(gw, form)?,
         "/models/save" => save_model(gw, form)?,
         "/routes/save" => save_route(gw, form)?,
         "/providers/remove" => remove_entry(gw, "providers", form)?,

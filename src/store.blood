@@ -59,7 +59,7 @@ pub fn cell_int(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
 
 pub fn cell_count(rows: bsqlite.RowSet, r: u64, c: u64) -> u64 { std.num.max(cell_int(rows, r, c), 0).to_u64() }
 
-priv const SCHEMA: str = "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL, models TEXT, rpm INTEGER NOT NULL, tpm INTEGER NOT NULL, concurrency INTEGER NOT NULL, max_body_bytes INTEGER NOT NULL, budget_nano INTEGER NOT NULL, expires_ns INTEGER NOT NULL, revoked INTEGER NOT NULL, created TEXT NOT NULL); CREATE TABLE IF NOT EXISTS spend (key_id TEXT NOT NULL, month TEXT NOT NULL, nano INTEGER NOT NULL, PRIMARY KEY (key_id, month)); CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, ts TEXT NOT NULL, key_id TEXT NOT NULL, app TEXT NOT NULL, mode TEXT NOT NULL, path TEXT NOT NULL, route TEXT NOT NULL, provider TEXT NOT NULL, upstream TEXT NOT NULL, status INTEGER NOT NULL, stream INTEGER NOT NULL, error_type TEXT NOT NULL, error_message TEXT NOT NULL, attempts INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, estimated INTEGER NOT NULL, cost_nano INTEGER NOT NULL, price_source TEXT NOT NULL, first_byte_ms INTEGER NOT NULL, total_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts); CREATE TABLE IF NOT EXISTS attempts (request_id TEXT NOT NULL, ts TEXT NOT NULL, n INTEGER NOT NULL, provider TEXT NOT NULL, upstream TEXT NOT NULL, class TEXT NOT NULL, status INTEGER NOT NULL, message TEXT NOT NULL, ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS attempts_ts ON attempts (ts); INSERT OR IGNORE INTO meta (name, value) VALUES ('revision', '1');"
+priv const SCHEMA: str = "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL, models TEXT, rpm INTEGER NOT NULL, tpm INTEGER NOT NULL, concurrency INTEGER NOT NULL, max_body_bytes INTEGER NOT NULL, budget_nano INTEGER NOT NULL, expires_ns INTEGER NOT NULL, revoked INTEGER NOT NULL, created TEXT NOT NULL); CREATE TABLE IF NOT EXISTS spend (key_id TEXT NOT NULL, month TEXT NOT NULL, nano INTEGER NOT NULL, PRIMARY KEY (key_id, month)); CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, ts TEXT NOT NULL, key_id TEXT NOT NULL, app TEXT NOT NULL, mode TEXT NOT NULL, path TEXT NOT NULL, route TEXT NOT NULL, provider TEXT NOT NULL, upstream TEXT NOT NULL, status INTEGER NOT NULL, stream INTEGER NOT NULL, error_type TEXT NOT NULL, error_message TEXT NOT NULL, attempts INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, estimated INTEGER NOT NULL, cost_nano INTEGER NOT NULL, price_source TEXT NOT NULL, first_byte_ms INTEGER NOT NULL, total_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts); CREATE TABLE IF NOT EXISTS attempts (request_id TEXT NOT NULL, ts TEXT NOT NULL, n INTEGER NOT NULL, provider TEXT NOT NULL, upstream TEXT NOT NULL, class TEXT NOT NULL, status INTEGER NOT NULL, message TEXT NOT NULL, ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS attempts_ts ON attempts (ts); CREATE TABLE IF NOT EXISTS provider_keys (id TEXT PRIMARY KEY, provider TEXT NOT NULL, sealed TEXT NOT NULL, hint TEXT NOT NULL, created TEXT NOT NULL); INSERT OR IGNORE INTO meta (name, value) VALUES ('revision', '1');"
 
 /// Opens the database at `path`, making it on first use.
 pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -122,6 +122,35 @@ pub fn revoke_key(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs 
         bump_revision(mut tx)?
         changed > 0
     }?
+}
+
+pub fn insert_provider_key(mut db: bsqlite.Database, k: StoredKey) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let _ = tx.exec_params("INSERT INTO provider_keys VALUES (?1, ?2, ?3, ?4, ?5)", [t(k.id), t(k.provider), t(k.sealed), t(k.hint), t(k.created)])?
+        bump_revision(mut tx)?
+    }?
+}
+
+/// Deletes one key of a provider. Returns whether there was one with that id.
+pub fn delete_provider_key(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let changed = tx.exec_params("DELETE FROM provider_keys WHERE id = ?1", [t(id)])?
+        bump_revision(mut tx)?
+        changed > 0
+    }?
+}
+
+/// Deletes all keys of a provider that goes away, so that another one with its name never gets them.
+pub fn delete_provider_keys(mut db: bsqlite.Database, provider: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let _ = tx.exec_params("DELETE FROM provider_keys WHERE provider = ?1", [t(provider)])?
+        bump_revision(mut tx)?
+    }?
+}
+
+pub fn read_provider_keys(mut db: bsqlite.Database) -> Vec<StoredKey> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, provider, sealed, hint, created FROM provider_keys ORDER BY created, id")?
+    [StoredKey { id: cell_text(rows, r, 0), provider: cell_text(rows, r, 1), sealed: cell_text(rows, r, 2), hint: cell_text(rows, r, 3), created: cell_text(rows, r, 4) } for r in 0..rows.len()]
 }
 
 pub fn read_keys(mut db: bsqlite.Database) -> Vec<ApiKey> needs { std.sys.Fs } fails { bsqlite.Error } {

@@ -1,0 +1,83 @@
+/// Provider keys that an admin adds in the panel, sealed before they reach the database.
+///
+/// Each is encrypted with ChaCha20-Poly1305 under a key of its own, which HKDF derives from
+/// `GATEWAY_SECRET_KEY` and the row's random id. The row's id and provider are sealed with it, so a
+/// row changed by hand to name another provider cannot be opened.
+namespace blood_gateway
+
+/// The shortest `GATEWAY_SECRET_KEY`. `openssl rand -base64 32` gives 44 characters.
+pub const MIN_SECRET_KEY: u64 = 32
+priv const NONCE_LEN: u64 = 12
+
+/// A provider key as the database holds it.
+@derive(Eq)
+pub struct StoredKey {
+    pub id: str,
+    pub provider: str,
+    /// The nonce, the ciphertext and its tag, in hex.
+    pub sealed: str,
+    /// Its last characters, to tell keys apart.
+    pub hint: str,
+    pub created: str,
+}
+
+/// A stored key does not open with this secret, or was changed.
+pub struct Unreadable {}
+
+priv fn row_key(secret: str, id: str) -> [u8; 32] {
+    std.crypto.hkdf_sha256_extract(id, secret)
+}
+
+priv fn bound_to(id: str, provider: str) -> str { "blood-gateway provider key\n$id\n$provider" }
+
+pub fn seal_key(secret: str, provider: str, plain: str, created: str) -> StoredKey needs { std.sys.Random } fails { BadRequest } {
+    let id = random_text(20) ?? fail BadRequest { message: "The system gave no random numbers. Try again." }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..NONCE_LEN { nonce[i] = (std.rand.below(256) ?? fail BadRequest { message: "The system gave no random numbers. Try again." }).to_u8() }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(nonce)
+    try { std.crypto.chacha20_poly1305_seal(row_key(secret, id), nonce, bound_to(id, provider), plain, mut out)? } catch { _ => fail BadRequest { message: "That key is too long." } }
+    StoredKey {
+        id, provider: provider.clone(), sealed: std.enc.hex_str(out.view_of()), created: created.clone(),
+        // A short key would be half given away by its end.
+        hint: if plain.len() >= 20 { plain[plain.len() - 4..plain.len()].clone() } else { "" },
+    }
+}
+
+pub fn StoredKey.open(k: StoredKey, secret: str) -> str fails { Unreadable } {
+    if k.sealed.len() < (NONCE_LEN + 16) * 2 { fail Unreadable {} }
+    let raw: Vec<u8> = std.Vec.filled(k.sealed.len() / 2, 0)
+    try { let _ = std.enc.hex_decode(k.sealed, mut raw)? } catch { _ => fail Unreadable {} }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..NONCE_LEN { nonce[i] = raw[i] }
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_open(row_key(secret, k.id), nonce, bound_to(k.id, k.provider), raw[NONCE_LEN..raw.len()], mut out)? } catch { _ => fail Unreadable {} }
+    try { std.bytes.to_str(out.view_of())?.clone() } catch { std.Malformed { .. } => fail Unreadable {} }
+}
+
+/// Checks a key someone pasted: it goes into a header, so it is one word of plain characters.
+pub fn check_provider_key(plain: str) fails { BadRequest } {
+    if plain.len() < 8 || plain.len() > 1000 { fail BadRequest { message: "An API key has 8 to 1000 characters." } }
+    for i in 0..plain.len() {
+        if plain.byte(i) <= ' ' || plain.byte(i) >= 127 { fail BadRequest { message: "An API key is one word, without spaces or line breaks." } }
+    }
+}
+
+/// Gives providers the keys from the database, after those from the environment.
+pub fn Config.add_stored(mut c: Config, stored: Vec<StoredKey>, secret: str) {
+    for k in stored {
+        let .Some(i) = c.provider_index(k.provider) else { continue }
+        // A server that took no key so far has an empty one in the list, which must not be used now.
+        c.providers[i].keys.retain { x => !x.source.is_empty() }
+        try {
+            let plain = k.open(secret)?
+            let id = "${k.provider}#${c.providers[i].keys.len() + 1}"
+            c.providers[i].keys.push(ProviderKey { id, source: "panel", secret: plain, weight: 1 })
+            c.providers[i].problem = ""
+        } catch {
+            Unreadable {} => if c.providers[i].keys.is_empty() {
+                c.providers[i].problem = "its stored key cannot be read; GATEWAY_SECRET_KEY is missing or is not the one the key was saved with"
+            },
+        }
+    }
+}

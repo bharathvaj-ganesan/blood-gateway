@@ -11,6 +11,8 @@ pub struct Options {
     pub addr: std.sys.SocketAddr,
     pub db_path: str,
     pub admin_token: str,
+    /// What provider keys in the database are encrypted with, or `""`.
+    pub secret_key: str,
     /// Environment variables, for provider keys.
     pub env: Vec<(str, str)>,
     pub workers: u64,

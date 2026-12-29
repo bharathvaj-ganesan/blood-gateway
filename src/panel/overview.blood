@@ -175,7 +175,7 @@ priv fn setup_steps(gw: Gateway, used: bool) -> html.Html {
     if ready && keys { return if used { html.Html.empty() } else { notice("", "Everything is set up. Point an app at the gateway with the steps on the Connect page.") } }
     html"""
         <section class="card pad"><h2>Set up the gateway</h2><ol class="steps">
-        <li ${html.attr_if("class", "ok", ready)}><h2>Connect a provider</h2><p>Set <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>GEMINI_API_KEY</code> or <code>OPENROUTER_API_KEY</code> and start the gateway again, or add another provider.</p><a href="/backstage/providers">Providers</a></li>
+        <li ${html.attr_if("class", "ok", ready)}><h2>Connect a provider</h2><p>Add an API key for OpenAI, Anthropic, Gemini, OpenRouter or another provider.</p><a href="/backstage/providers">Providers</a></li>
         <li ${html.attr_if("class", "ok", keys)}><h2>Create a key</h2><p>Each app or person gets their own, with limits of its own.</p><a href="/backstage/keys/edit">Create a key</a></li>
         <li><h2>Point an app at the gateway</h2><p>Copy the settings for the app you use.</p><a href="/backstage/connect">Connect</a></li></ol></section><div class="block"></div>
         """
