@@ -1,0 +1,632 @@
+/// The gateway's configuration: a JSON document naming providers, models and routes.
+///
+/// [[Config.parse]] checks everything it can without the environment. [[Config.chain]] turns the
+/// model name a client used into the deployments to try, in order.
+namespace blood_gateway
+
+@derive(Eq, Show)
+pub struct ConfigError { pub message: str }
+
+@derive(Copy, Eq, Show)
+pub struct Timeouts {
+    pub connect_ms: u64 = 10_000,
+    pub headers_ms: u64 = 60_000,
+    pub idle_ms: u64 = 90_000,
+    pub total_ms: u64 = 600_000,
+}
+
+/// Dollars per million tokens.
+@derive(Copy, Eq, Show)
+pub struct Price {
+    pub input: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub cached: f64 = 0.0,
+    pub cache_write: f64 = 0.0,
+}
+
+/// What `u` costs, in billionths of a dollar.
+pub fn Price.cost_nano(p: Price, u: Usage) -> u64 {
+    let fresh = u.input.saturating_sub(u.cached + u.cache_write)
+    // One token at $1 per million is 1000 billionths of a dollar.
+    let nano = (fresh.to_f64() * p.input + u.cached.to_f64() * p.cached + u.cache_write.to_f64() * p.cache_write + u.output.to_f64() * p.output) * 1000.0
+    if nano > 0.0 { (nano + 0.5).to_u64() } else { 0 }
+}
+
+pub struct ProviderKey {
+    /// `provider#1`, stable across restarts and safe to show.
+    pub id: str,
+    /// Where the key comes from, such as `env:OPENAI_API_KEY`.
+    pub source: str,
+    pub secret: str,
+    pub weight: u64,
+}
+
+pub struct Provider {
+    pub name: str,
+    pub kind: Kind,
+    pub base_url: str,
+    pub keys: Vec<ProviderKey> = [],
+    pub allow_private: bool = false,
+    pub no_stream_options: bool = false,
+    pub timeouts: Timeouts = Timeouts {},
+    /// Why this provider cannot be used, or `""`.
+    pub problem: str = "",
+}
+
+pub struct Model {
+    pub name: str,
+    pub provider: str,
+    pub upstream: str,
+    pub price: Option<Price> = .None,
+    pub tools: bool = true,
+    pub vision: bool = true,
+    pub reasoning: bool = true,
+    pub embedding: bool = false,
+    pub default_max_tokens: u64 = 0,
+    pub timeouts: Option<Timeouts> = .None,
+}
+
+pub struct RouteTarget { pub model: str, pub weight: u64 }
+
+pub struct RouteConfig {
+    pub name: str,
+    pub targets: Vec<RouteTarget>,
+    pub fallback: Vec<str> = [],
+    pub fallback_on: Vec<Class> = [Class.RateLimited, Class.Unavailable],
+    pub max_attempts: u64 = 3,
+    pub backoff_base_ms: u64 = 200,
+    pub backoff_max_ms: u64 = 2000,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub rpm: u64 = 0,
+    pub tpm: u64 = 0,
+    pub concurrency: u64 = 0,
+    pub max_body_bytes: u64 = 26_214_400,
+}
+
+pub struct Config {
+    pub providers: Vec<Provider> = [],
+    pub models: Vec<Model> = [],
+    pub routes: Vec<RouteConfig> = [],
+    /// Names in passthrough paths that reach a provider with another name.
+    pub passthrough: Vec<(str, str)> = [],
+    pub key_limits: Limits = Limits {},
+    pub retention_days: u64 = 30,
+    pub max_inflight_bytes: u64 = 536_870_912,
+}
+
+/// One model at one provider, reached with one provider key.
+pub struct Deployment {
+    pub id: str,
+    pub key_id: str,
+    pub provider: str,
+    pub secret: str,
+    pub weight: u64,
+    pub target: Target,
+    pub allow_private: bool,
+    pub timeouts: Timeouts,
+    pub price: Option<Price>,
+    pub tools: bool,
+    pub vision: bool,
+    pub embedding: bool,
+}
+
+/// A route ready to use: what to try, how often, and when to move on to the next one.
+pub struct Route {
+    pub name: str,
+    pub targets: Vec<Deployment> = [],
+    pub fallback_on: Vec<Class> = [Class.RateLimited, Class.Unavailable],
+    pub max_attempts: u64 = 3,
+    pub backoff_base_ms: u64 = 200,
+    pub backoff_max_ms: u64 = 2000,
+    /// Why nothing can be tried, when `targets` is empty.
+    pub problem: str = "",
+}
+
+priv const DAY_MS: u64 = 86_400_000
+
+priv fn wrong(message: str) -> ConfigError { ConfigError { message: message.clone() } }
+
+/// Refuses fields it does not know, so a typo is an error and not a setting silently ignored.
+priv fn check_fields(n: std.json.DocNode, at: str, known: [str]) fails { ConfigError } {
+    if !n.is_object() { fail wrong("$at must be an object") }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let ok = false
+        for k in known { if f.key_eq(k) { ok = true } }
+        if !ok { fail wrong("$at: unknown field ${quoted(f.key_str())}") }
+    }
+}
+
+priv fn text_at(n: std.json.DocNode, key: str, at: str) -> str fails { ConfigError } {
+    match n.get(key) {
+        .Some(v) => {
+            let .Some(s) = v.as_str() else { fail wrong("$at.$key must be text") }
+            s
+        },
+        .None => "",
+    }
+}
+
+priv fn number_at(n: std.json.DocNode, key: str, at: str, fallback: u64, max: u64) -> u64 fails { ConfigError } {
+    match n.get(key) {
+        .Some(v) => {
+            let .Some(x) = v.as_u64() else { fail wrong("$at.$key must be a whole number") }
+            if x > max { fail wrong("$at.$key must be at most $max") }
+            x
+        },
+        .None => fallback,
+    }
+}
+
+priv fn bool_at(n: std.json.DocNode, key: str, at: str, fallback: bool) -> bool fails { ConfigError } {
+    match n.get(key) {
+        .Some(v) => {
+            let .Some(x) = v.as_bool() else { fail wrong("$at.$key must be true or false") }
+            x
+        },
+        .None => fallback,
+    }
+}
+
+priv fn price_at(n: std.json.DocNode, key: str, at: str, fallback: f64) -> f64 fails { ConfigError } {
+    match n.get(key) {
+        .Some(v) => {
+            let .Some(x) = v.as_f64() else { fail wrong("$at.$key must be a number") }
+            if !(x >= 0.0 && x <= 100_000.0) { fail wrong("$at.$key must be between 0 and 100000") }
+            x
+        },
+        .None => fallback,
+    }
+}
+
+/// Splits `"250ms"` into its number and unit.
+priv fn split_unit(s: str) -> (f64, str) fails { std.Malformed } {
+    let i: u64 = 0
+    while i < s.len() && ((s.byte(i) >= '0' && s.byte(i) <= '9') || s.byte(i) == '.') { i += 1 }
+    (std.num.parse_f64(s[0..i])?, s[i..s.len()].clone())
+}
+
+/// A duration such as `"30s"`, `"250ms"` or `"2m"`.
+priv fn duration_at(n: std.json.DocNode, key: str, at: str, fallback: u64) -> u64 fails { ConfigError } {
+    let s = text_at(n, key, at)?
+    if s.is_empty() { return fallback }
+    let (value, unit): (f64, str) = split_unit(s) ?? (-1.0, "")
+    let scale: f64 = match unit { "ms" => 1.0, "s" => 1000.0, "m" => 60_000.0, "h" => 3_600_000.0, _ => -1.0 }
+    if scale < 0.0 || value < 0.0 || value * scale > DAY_MS.to_f64() {
+        fail wrong("$at.$key must be a duration such as \"30s\", at most 24h")
+    }
+    (value * scale).to_u64()
+}
+
+/// A size in bytes: a number, or text such as `"25MB"`.
+priv fn size_at(n: std.json.DocNode, key: str, at: str, fallback: u64) -> u64 fails { ConfigError } {
+    let .Some(v) = n.get(key) else { return fallback }
+    if v.as_u64() is .Some(x) { if x <= 1_099_511_627_776 { return x } }
+    let (value, unit): (f64, str) = split_unit(v.as_str() ?? "") ?? (-1.0, "")
+    let scale: f64 = match unit { "" | "B" => 1.0, "KB" => 1024.0, "MB" => 1_048_576.0, "GB" => 1_073_741_824.0, _ => -1.0 }
+    if scale < 0.0 || value < 0.0 || value * scale > 1_099_511_627_776.0 { fail wrong("$at.$key must be a size such as \"25MB\"") }
+    (value * scale).to_u64()
+}
+
+priv fn timeouts_at(n: std.json.DocNode, at: str, base: Timeouts) -> Timeouts fails { ConfigError } {
+    let .Some(t) = n.get("timeouts") else { return base }
+    let here = "$at.timeouts"
+    check_fields(t, here, ["connect", "headers", "idle", "total"])?
+    Timeouts {
+        connect_ms: duration_at(t, "connect", here, base.connect_ms)?,
+        headers_ms: duration_at(t, "headers", here, base.headers_ms)?,
+        idle_ms: duration_at(t, "idle", here, base.idle_ms)?,
+        total_ms: duration_at(t, "total", here, base.total_ms)?,
+    }
+}
+
+priv struct Builtin { name: str, kind: Kind, base_url: str, variable: str }
+
+priv fn builtins() -> Vec<Builtin> {
+    [
+        Builtin { name: "openai", kind: .OpenAi, base_url: "https://api.openai.com/v1", variable: "OPENAI_API_KEY" },
+        Builtin { name: "anthropic", kind: .Anthropic, base_url: "https://api.anthropic.com", variable: "ANTHROPIC_API_KEY" },
+        Builtin { name: "gemini", kind: .Gemini, base_url: "https://generativelanguage.googleapis.com", variable: "GEMINI_API_KEY" },
+        Builtin { name: "openrouter", kind: .OpenAi, base_url: "https://openrouter.ai/api/v1", variable: "OPENROUTER_API_KEY" },
+    ]
+}
+
+pub fn env_value(env: Vec<(str, str)>, name: str) -> str {
+    for i in 0..env.len() { if env[i].0 == name { return env[i].1.trim() } }
+    ""
+}
+
+/// Names go into URLs, headers and metric labels, so they stay simple.
+priv fn check_name(name: str, at: str) fails { ConfigError } {
+    if name.is_empty() || name.len() > 100 { fail wrong("$at: a name must have 1 to 100 characters") }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':'
+        if !ok { fail wrong("$at: the name ${quoted(name)} may only use letters, digits and - _ . :") }
+    }
+}
+
+/// Reads a configuration. `env` supplies provider keys; a missing one is a provider's `problem`
+/// and not an error, so the rest keeps working.
+pub fn Config.parse(text: str, env: Vec<(str, str)>) -> Config fails { ConfigError } {
+    let source = if text.trim().is_empty() { "{}" } else { text.clone() }
+    let doc = try { std.json.Doc.parse(source)? } catch {
+        e => fail wrong("the configuration is not valid JSON: ${e.format_in(source)}"),
+    }
+    let root = doc.root()
+    check_fields(root, "configuration", ["providers", "models", "routes", "passthrough", "defaults", "auto_providers"])?
+    let c = Config {}
+    let timeouts = Timeouts {}
+    if root.get("defaults") is .Some(d) {
+        check_fields(d, "defaults", ["key_limits", "request_retention_days", "max_inflight_body_bytes", "timeouts"])?
+        timeouts = timeouts_at(d, "defaults", timeouts)?
+        c.retention_days = number_at(d, "request_retention_days", "defaults", c.retention_days, 3650)?
+        c.max_inflight_bytes = size_at(d, "max_inflight_body_bytes", "defaults", c.max_inflight_bytes)?
+        if d.get("key_limits") is .Some(l) {
+            let at = "defaults.key_limits"
+            check_fields(l, at, ["rpm", "tpm", "concurrency", "max_body_bytes"])?
+            c.key_limits = Limits {
+                rpm: number_at(l, "rpm", at, 0, 1_000_000_000)?,
+                tpm: number_at(l, "tpm", at, 0, 1_000_000_000)?,
+                concurrency: number_at(l, "concurrency", at, 0, 1_000_000)?,
+                max_body_bytes: size_at(l, "max_body_bytes", at, c.key_limits.max_body_bytes)?,
+            }
+        }
+    }
+    if root.get("providers") is .Some(list) {
+        if !list.is_array() { fail wrong("providers must be a list") }
+        let it = list.elems()
+        let i: u64 = 0
+        while it.next(list) is .Some(p) {
+            c.providers.push(read_provider(p, "providers[$i]", timeouts, env)?)
+            i += 1
+        }
+    }
+    let auto = bool_at(root, "auto_providers", "configuration", true)?
+    for b in builtins() {
+        if !auto || c.provider_index(b.name).is_some() { continue }
+        let p = Provider { name: b.name.clone(), kind: b.kind, base_url: b.base_url.clone(), timeouts }
+        add_key(mut p, "env:${b.variable}", 1, env)
+        c.providers.push(move p)
+    }
+    if root.get("models") is .Some(list) {
+        if !list.is_array() { fail wrong("models must be a list") }
+        let it = list.elems()
+        let i: u64 = 0
+        while it.next(list) is .Some(m) {
+            let model = read_model(m, "models[$i]", timeouts)?
+            if c.model_index(model.name).is_some() { fail wrong("models[$i]: ${quoted(model.name)} is defined twice") }
+            if c.provider_index(model.provider).is_none() { fail wrong("models[$i]: no provider named ${quoted(model.provider)}") }
+            c.models.push(move model)
+            i += 1
+        }
+    }
+    if root.get("routes") is .Some(routes) {
+        if !routes.is_object() { fail wrong("routes must be an object: {\"name\": {\"deployments\": [...]}}") }
+        let it = routes.fields()
+        while it.next(routes) is .Some(f) { c.routes.push(read_route(f.key_str(), f.value)?) }
+    }
+    for r in c.routes {
+        for t in r.targets {
+            if !c.knows_model(t.model) { fail wrong("routes.${r.name}: no model named ${quoted(t.model)}") }
+        }
+        for name in r.fallback {
+            if name == r.name { fail wrong("routes.${r.name}: a route cannot fall back to itself") }
+            if c.route_index(name).is_none() && !c.knows_model(name) { fail wrong("routes.${r.name}: no route or model named ${quoted(name)}") }
+        }
+    }
+    if root.get("passthrough") is .Some(map) {
+        if !map.is_object() { fail wrong("passthrough must be an object: {\"openai\": \"my-provider\"}") }
+        let it = map.fields()
+        while it.next(map) is .Some(f) {
+            let to = f.value.as_str() ?? ""
+            if c.provider_index(to).is_none() { fail wrong("passthrough.${f.key_str()}: no provider named ${quoted(to)}") }
+            c.passthrough.push((f.key_str(), to))
+        }
+    }
+    c
+}
+
+/// `true` for an alias, or for `provider/model` with a known provider.
+priv fn Config.knows_model(c: Config, name: str) -> bool {
+    if c.model_index(name).is_some() { return true }
+    let slash = name.find("/") ?? name.len()
+    slash + 1 < name.len() && c.provider_index(name[0..slash]).is_some()
+}
+
+priv fn read_provider(n: std.json.DocNode, at: str, base: Timeouts, env: Vec<(str, str)>) -> Provider fails { ConfigError } {
+    check_fields(n, at, ["name", "kind", "base_url", "keys", "allow_private", "timeouts", "quirks"])?
+    let name = text_at(n, "name", at)?
+    check_name(name, at)?
+    if name == "v1" || name == "backstage" || name == "health" { fail wrong("$at: ${quoted(name)} is one of the gateway's own paths") }
+    let p = Provider { name: name.clone(), kind: .OpenAi, base_url: "", timeouts: timeouts_at(n, at, base)?, allow_private: bool_at(n, "allow_private", at, false)? }
+    let variable = ""
+    let builtin = false
+    for b in builtins() {
+        if b.name != name { continue }
+        builtin = true
+        p.kind = b.kind
+        p.base_url = b.base_url.clone()
+        variable = "env:${b.variable}"
+    }
+    let kind = text_at(n, "kind", at)?
+    if !kind.is_empty() {
+        let .Some(k) = Kind.parse(kind) else { fail wrong("$at.kind must be openai_compatible, anthropic or gemini") }
+        p.kind = k
+    } else if !builtin {
+        fail wrong("$at.kind is required: openai_compatible, anthropic or gemini")
+    }
+    let url = text_at(n, "base_url", at)?
+    if !url.is_empty() { p.base_url = check_url(url, p.allow_private, at)? }
+    if p.base_url.is_empty() { fail wrong("$at.base_url is required") }
+    if n.get("quirks") is .Some(q) {
+        check_fields(q, "$at.quirks", ["no_stream_options"])?
+        p.no_stream_options = bool_at(q, "no_stream_options", "$at.quirks", false)?
+    }
+    match n.get("keys") {
+        .Some(keys) => {
+            if !keys.is_array() { fail wrong("$at.keys must be a list such as [\"env:MY_KEY\"]") }
+            let it = keys.elems()
+            while it.next(keys) is .Some(k) {
+                let source = k.as_str() ?? json_text(k, "ref")
+                if !source.starts_with("env:") || source.len() < 5 {
+                    // A key pasted here would sit in the database and in every export.
+                    fail wrong("$at.keys: name an environment variable, such as \"env:MY_KEY\"")
+                }
+                let weight = if k.is_object() { number_at(k, "weight", "$at.keys", 1, 1000)? } else { 1 }
+                add_key(mut p, source, std.num.max(weight, 1), env)
+            }
+        },
+        .None => if !variable.is_empty() { add_key(mut p, variable, 1, env) } else {
+            // A local server often needs no key.
+            p.keys.push(ProviderKey { id: "$name#1", source: "", secret: "", weight: 1 })
+        },
+    }
+    p
+}
+
+priv fn add_key(mut p: Provider, source: str, weight: u64, env: Vec<(str, str)>) {
+    let variable = source[4..source.len()].clone()
+    let secret = env_value(env, variable)
+    if secret.is_empty() {
+        if p.keys.len() == 0 { p.problem = "the environment variable $variable is not set" }
+        return
+    }
+    p.problem = ""
+    p.keys.push(ProviderKey { id: "${p.name}#${p.keys.len() + 1}", source: source.clone(), secret, weight })
+}
+
+priv fn check_url(url: str, allow_private: bool, at: str) -> str fails { ConfigError } {
+    if !url.starts_with("https://") {
+        if !url.starts_with("http://") { fail wrong("$at.base_url must start with https://") }
+        if !allow_private { fail wrong("$at.base_url: plain http:// needs \"allow_private\": true") }
+    }
+    if url.contains("?") || url.contains("#") || url.contains("@") { fail wrong("$at.base_url must be a plain URL with no query or user name") }
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+priv fn read_model(n: std.json.DocNode, at: str, base: Timeouts) -> Model fails { ConfigError } {
+    check_fields(n, at, ["name", "provider", "upstream_model", "price", "caps", "default_max_tokens", "timeouts"])?
+    let name = text_at(n, "name", at)?
+    check_name(name, at)?
+    let upstream = text_at(n, "upstream_model", at)?
+    let m = Model {
+        name: name.clone(),
+        provider: text_at(n, "provider", at)?,
+        upstream: if upstream.is_empty() { name } else { upstream },
+        default_max_tokens: number_at(n, "default_max_tokens", at, 0, 10_000_000)?,
+    }
+    if n.get("timeouts").is_some() { m.timeouts = .Some(timeouts_at(n, at, base)?) }
+    if n.get("caps") is .Some(caps) {
+        let here = "$at.caps"
+        check_fields(caps, here, ["tools", "vision", "reasoning", "embedding"])?
+        m.tools = bool_at(caps, "tools", here, true)?
+        m.vision = bool_at(caps, "vision", here, true)?
+        m.reasoning = bool_at(caps, "reasoning", here, true)?
+        m.embedding = bool_at(caps, "embedding", here, false)?
+    }
+    if n.get("price") is .Some(p) {
+        let here = "$at.price"
+        check_fields(p, here, ["input_per_mtok", "output_per_mtok", "cached_input_per_mtok", "cache_write_per_mtok"])?
+        let input = price_at(p, "input_per_mtok", here, 0.0)?
+        m.price = .Some(Price {
+            input,
+            output: price_at(p, "output_per_mtok", here, 0.0)?,
+            cached: price_at(p, "cached_input_per_mtok", here, input)?,
+            cache_write: price_at(p, "cache_write_per_mtok", here, input)?,
+        })
+    }
+    m
+}
+
+priv fn read_route(name: str, n: std.json.DocNode) -> RouteConfig fails { ConfigError } {
+    let at = "routes.$name"
+    check_name(name, at)?
+    check_fields(n, at, ["deployments", "retry", "fallback", "fallback_on"])?
+    let r = RouteConfig { name: name.clone(), targets: [] }
+    let .Some(list) = n.get("deployments") else { fail wrong("$at.deployments is required") }
+    let it = list.elems()
+    while it.next(list) is .Some(d) {
+        check_fields(d, "$at.deployments", ["model", "weight"])?
+        r.targets.push(RouteTarget {
+            model: text_at(d, "model", "$at.deployments")?,
+            weight: std.num.max(number_at(d, "weight", "$at.deployments", 1, 1000)?, 1),
+        })
+    }
+    if r.targets.len() == 0 { fail wrong("$at.deployments must list at least one {\"model\": ...}") }
+    if n.get("retry") is .Some(retry) {
+        let here = "$at.retry"
+        check_fields(retry, here, ["max_attempts", "backoff_base", "backoff_max"])?
+        r.max_attempts = std.num.max(number_at(retry, "max_attempts", here, r.max_attempts, 10)?, 1)
+        r.backoff_base_ms = duration_at(retry, "backoff_base", here, r.backoff_base_ms)?
+        r.backoff_max_ms = duration_at(retry, "backoff_max", here, r.backoff_max_ms)?
+    }
+    if n.get("fallback") is .Some(names) {
+        let fi = names.elems()
+        while fi.next(names) is .Some(f) {
+            let .Some(s) = f.as_str() else { fail wrong("$at.fallback must be a list of names") }
+            r.fallback.push(s)
+        }
+    }
+    if n.get("fallback_on") is .Some(classes) {
+        r.fallback_on = []
+        let ci = classes.elems()
+        while ci.next(classes) is .Some(f) {
+            let .Some(class) = Class.parse_fallback(f.as_str() ?? "") else {
+                fail wrong("$at.fallback_on may list rate_limited, unavailable, timeout, connect, upstream_auth and context_length_exceeded")
+            }
+            r.fallback_on.push(class)
+        }
+    }
+    r
+}
+
+pub fn Config.provider_index(c: Config, name: str) -> Option<u64> {
+    for i in 0..c.providers.len() { if c.providers[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Config.model_index(c: Config, name: str) -> Option<u64> {
+    for i in 0..c.models.len() { if c.models[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Config.route_index(c: Config, name: str) -> Option<u64> {
+    for i in 0..c.routes.len() { if c.routes[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The configured model for `upstream` at `provider`, if there is one: its price also applies when
+/// a client uses the long name.
+pub fn Config.model_for(c: Config, provider: str, upstream: str) -> Option<u64> {
+    for i in 0..c.models.len() { if c.models[i].provider == provider && c.models[i].upstream == upstream { return .Some(i) } }
+    .None
+}
+
+/// Appends one deployment per provider key for a model name: an alias or `provider/model`.
+priv fn Config.add_deployments(c: Config, name: str, weight: u64, mut r: Route) {
+    let mi = c.model_index(name)
+    let provider = ""
+    let upstream = ""
+    if mi is .Some(i) {
+        provider = c.models[i].provider.clone()
+        upstream = c.models[i].upstream.clone()
+    } else {
+        let slash = name.find("/") ?? name.len()
+        if slash + 1 >= name.len() { return }
+        provider = name[0..slash].clone()
+        upstream = name[slash + 1..name.len()].clone()
+        mi = c.model_for(provider, upstream)
+    }
+    let .Some(pi) = c.provider_index(provider) else { return }
+    if !c.providers[pi].problem.is_empty() {
+        if !r.problem.is_empty() { r.problem.push("; ") }
+        r.problem.push("$provider: ${c.providers[pi].problem}")
+        return
+    }
+    for k in 0..c.providers[pi].keys.len() {
+        let d = Deployment {
+            id: "${c.providers[pi].keys[k].id}/$upstream",
+            key_id: c.providers[pi].keys[k].id.clone(),
+            provider: provider.clone(),
+            secret: c.providers[pi].keys[k].secret.clone(),
+            weight: weight * c.providers[pi].keys[k].weight,
+            target: Target {
+                kind: c.providers[pi].kind,
+                base_url: c.providers[pi].base_url.clone(),
+                model: upstream.clone(),
+                no_stream_options: c.providers[pi].no_stream_options,
+                reasoning: true,
+            },
+            allow_private: c.providers[pi].allow_private,
+            timeouts: c.providers[pi].timeouts,
+            price: .None, tools: true, vision: true, embedding: false,
+        }
+        if mi is .Some(i) {
+            d.target.reasoning = c.models[i].reasoning
+            d.target.default_max_tokens = c.models[i].default_max_tokens
+            d.timeouts = c.models[i].timeouts ?? d.timeouts
+            d.price = c.models[i].price
+            d.tools = c.models[i].tools
+            d.vision = c.models[i].vision
+            d.embedding = c.models[i].embedding
+        }
+        r.targets.push(move d)
+    }
+}
+
+priv fn Config.route(c: Config, name: str) -> Option<Route> {
+    if c.route_index(name) is .Some(i) {
+        let r = Route {
+            name: name.clone(),
+            fallback_on: c.routes[i].fallback_on.clone(),
+            max_attempts: c.routes[i].max_attempts,
+            backoff_base_ms: c.routes[i].backoff_base_ms,
+            backoff_max_ms: c.routes[i].backoff_max_ms,
+        }
+        for t in 0..c.routes[i].targets.len() { c.add_deployments(c.routes[i].targets[t].model, c.routes[i].targets[t].weight, mut r) }
+        return .Some(r)
+    }
+    if !c.knows_model(name) { return .None }
+    let r = Route { name: name.clone() }
+    c.add_deployments(name, 1, mut r)
+    .Some(r)
+}
+
+/// The routes to try for `name`, in order: the one it names, then that route's fallbacks. Empty
+/// when nothing has that name.
+pub fn Config.chain(c: Config, name: str) -> Vec<Route> {
+    let out: Vec<Route> = []
+    let .Some(first) = c.route(name) else { return out }
+    out.push(move first)
+    if c.route_index(name) is .Some(i) {
+        for f in 0..c.routes[i].fallback.len() {
+            if c.route(c.routes[i].fallback[f]) is .Some(next) { out.push(move next) }
+        }
+    }
+    out
+}
+
+/// Every name the same model goes by, for checking a key's model list.
+pub fn Config.same_model(c: Config, name: str) -> Vec<str> {
+    let out: Vec<str> = [name.clone()]
+    if c.model_index(name) is .Some(i) {
+        push_unique(mut out, "${c.models[i].provider}/${c.models[i].upstream}")
+        return out
+    }
+    let slash = name.find("/") ?? name.len()
+    if slash + 1 < name.len() {
+        if c.model_for(name[0..slash], name[slash + 1..name.len()]) is .Some(i) { push_unique(mut out, c.models[i].name) }
+    }
+    out
+}
+
+/// The provider a passthrough path `/name/...` reaches.
+pub fn Config.passthrough_provider(c: Config, name: str) -> Option<u64> {
+    for i in 0..c.passthrough.len() { if c.passthrough[i].0 == name { return c.provider_index(c.passthrough[i].1) } }
+    c.provider_index(name)
+}
+
+/// The route for passing requests through to a provider: each of its keys, whatever the model.
+pub fn Config.pass_route(c: Config, pi: u64, model: str) -> Route {
+    let r = Route { name: c.providers[pi].name.clone(), problem: c.providers[pi].problem.clone() }
+    let mi = c.model_for(c.providers[pi].name, model)
+    for k in 0..c.providers[pi].keys.len() {
+        r.targets.push(Deployment {
+            // A failure here says something about the key, not about one model.
+            id: c.providers[pi].keys[k].id.clone(), key_id: c.providers[pi].keys[k].id.clone(),
+            provider: r.name.clone(), secret: c.providers[pi].keys[k].secret.clone(), weight: c.providers[pi].keys[k].weight,
+            target: Target { kind: c.providers[pi].kind, base_url: c.providers[pi].base_url.clone(), model: model.clone() },
+            allow_private: c.providers[pi].allow_private,
+            timeouts: match mi { .Some(i) => c.models[i].timeouts ?? c.providers[pi].timeouts, .None => c.providers[pi].timeouts },
+            price: match mi { .Some(i) => c.models[i].price, .None => .None },
+            tools: true, vision: true, embedding: false,
+        })
+    }
+    r
+}

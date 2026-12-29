@@ -1,0 +1,68 @@
+/// List prices from models.dev, used for models whose price is not configured.
+namespace blood_gateway
+
+priv const CATALOG_URL: str = "https://models.dev/api.json"
+priv const MAX_CATALOG_BYTES: u64 = 33_554_432
+
+/// Reads prices by `provider/model`. An entry that makes no sense is left out.
+pub fn read_catalog(text: [u8]) -> Map<str, Price> fails { std.json.Bad } {
+    let out: Map<str, Price> = Map.new()
+    let doc = std.json.Doc.parse_bytes(text)?
+    let root = doc.root()
+    let providers = root.fields()
+    while providers.next(root) is .Some(p) {
+        // The catalog calls Gemini's API `google`.
+        let provider = if p.key_eq("google") { "gemini" } else { p.key_str() }
+        let .Some(models) = p.value.get("models") else { continue }
+        let it = models.fields()
+        while it.next(models) is .Some(m) {
+            let .Some(cost) = m.value.get("cost") else { continue }
+            let input = json_f64(cost, "input")
+            let output = json_f64(cost, "output")
+            if !(input >= 0.0 && input < 100_000.0 && output >= 0.0 && output < 100_000.0) { continue }
+            let cached = if cost.get("cache_read").is_some() { json_f64(cost, "cache_read") } else { input }
+            let write = if cost.get("cache_write").is_some() { json_f64(cost, "cache_write") } else { input }
+            let _ = out.put("$provider/${m.key_str()}", Price { input, output, cached, cache_write: write })
+        }
+    }
+    out
+}
+
+/// The prices in the catalog's own shape, for keeping between restarts.
+pub fn write_catalog(prices: Map<str, Price>) -> str {
+    let names = prices.keys()
+    names.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let open = ""
+    for name in names {
+        let slash = name.find("/") ?? 0
+        let provider = name[0..slash].clone()
+        if provider != open || out.len() == 1 {
+            if out.len() > 1 { out.push_str("}},") }
+            out.push_str("${quoted(provider)}:{\"models\":{")
+            open = provider
+        } else {
+            out.push_byte(',')
+        }
+        let p = prices.lookup_str(name) ?? Price {}
+        out.push_str("${quoted(name[slash + 1..name.len()])}:{\"cost\":{\"input\":${p.input},\"output\":${p.output},\"cache_read\":${p.cached},\"cache_write\":${p.cache_write}}}")
+    }
+    out.push_str(if out.len() > 1 { "}}}" } else { "}" })
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Fetches the catalog, or `None` when it cannot be had: old prices stay in use.
+pub fn fetch_catalog() -> Option<Map<str, Price>> needs { Io } {
+    try {
+        let s = http.HttpStream.open(http.ClientRequest.get(CATALOG_URL).with_timeout(http.ClientTimeout {
+            connect_ms: 10_000, headers_ms: 20_000, idle_ms: 20_000, total_ms: 60_000,
+        }), http.StreamConfig { max_body_bytes: .Some(MAX_CATALOG_BYTES) })?
+        defer http.HttpStream.close(move s)
+        if !s.is_ok() { return .None }
+        let body = std.bytes.Bytes.new()
+        while s.next_chunk()? is .Some(piece) { body.push_bytes(piece) }
+        let prices = read_catalog(body.view_of())?
+        if prices.is_empty() { .None } else { .Some(prices) }
+    } catch { _ => .None }
+}

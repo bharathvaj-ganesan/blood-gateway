@@ -1,0 +1,250 @@
+/// One client connection: reading requests and writing answers over HTTP/1.1.
+///
+/// Heads and chunked bodies are parsed by `pkg/http`. This file decides limits and deadlines. The
+/// body stays unread until the caller has checked who is asking.
+namespace blood_gateway
+
+pub bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
+
+bundle Wire = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// How long a client has to send a request's head.
+priv const HEAD_TIMEOUT_NS: u64 = 15_000_000_000
+/// How long a body may go without any progress.
+priv const BODY_TIMEOUT_NS: u64 = 30_000_000_000
+/// A client that stops reading is given up on after this long.
+priv const WRITE_TIMEOUT_NS: u64 = 30_000_000_000
+priv const READ_BYTES: u64 = 65_536
+/// How much of an unread body is thrown away so that the client sees the refusal and not a reset.
+priv const DRAIN_BYTES: u64 = 67_108_864
+priv const DRAIN_NS: u64 = 2_000_000_000
+
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    /// Names in lower case, in the order they came.
+    pub headers: Vec<(str, str)>,
+    pub content_length: u64,
+    pub chunked: bool,
+    pub expect_continue: bool,
+}
+
+pub fn Request.header(r: Request, name: str) -> str {
+    for h in r.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+/// A query parameter, decoded, or `""`.
+pub fn query_value(query: str, name: str) -> str {
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        if eq < part.len() && part[0..eq] == name {
+            let out = ""
+            std.enc.push_percent_decode_form_lossy(mut out, part[eq + 1..part.len()])
+            return out
+        }
+    }
+    ""
+}
+
+pub struct Conn {
+    sock: http.Socket,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Whether the client reads chunked bodies, which HTTP/1.0 clients do not.
+    can_chunk: bool = true,
+    pub keep_alive: bool = true,
+    /// The request's body, or part of it, is still unread.
+    body_waiting: bool = false,
+    /// Bytes were sent for the current request.
+    pub answered: bool = false,
+    /// The request was `HEAD`: its answer has headers only.
+    head_only: bool = false,
+}
+
+pub fn Conn.new(move sock: http.Socket) -> Conn { Conn { sock: move sock } }
+
+/// Reads more bytes. Returns false at the end of the stream, on an error, or at the deadline.
+priv fn Conn.fill(mut c: Conn, deadline: u64) -> bool needs { Wire } {
+    try { c.sock.read(mut c.rx, READ_BYTES, deadline)? > 0 } catch { _ => false }
+}
+
+/// The next request, or `None` when the connection is finished.
+pub fn Conn.next_request(mut c: Conn) -> Option<Request> needs { Wire } {
+    c.body_waiting = false
+    c.answered = false
+    let deadline = std.sys.Clock.now() + HEAD_TIMEOUT_NS
+    let scanned: u64 = 0
+    loop {
+        if c.rx.len() > 0 {
+            match http.next_head(c.rx.view_of(), mut scanned) {
+                .Whole { head, end } => {
+                    let r = Request {
+                        method: http.method_name(head.method),
+                        path: http.path(c.rx.view_of(), head),
+                        query: http.query_text(c.rx.view_of(), head),
+                        headers: header_pairs(c.rx.view_of(), head.headers),
+                        content_length: head.content_length,
+                        chunked: head.chunked,
+                        expect_continue: head.expect_continue,
+                    }
+                    c.can_chunk = head.minor >= 1
+                    c.keep_alive = head.keep_alive
+                    c.head_only = head.method is .Head
+                    c.body_waiting = head.chunked || head.content_length > 0
+                    c.rx.consume(end)
+                    return .Some(r)
+                },
+                .Refused { status, .. } => {
+                    c.keep_alive = false
+                    let _ = c.respond(status, [], error_body(.OpenAi, status, "invalid_request_error", http.reason(status), ""))
+                    return .None
+                },
+                .More => (),
+            }
+        }
+        if !c.fill(deadline) { return .None }
+    }
+}
+
+priv fn header_pairs(rx: [u8], lines: std.bytes.Span) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let text = std.text.from_utf8_lossy(rx[lines.off.to_u64()..lines.off.to_u64() + lines.len.to_u64()])
+    for line in text.split("\r\n") {
+        let colon = line.find(":") ?? line.len()
+        if colon < line.len() { out.push((ascii_lower(line[0..colon]), line[colon + 1..line.len()].trim().clone())) }
+    }
+    out
+}
+
+/// Waits up to `ns` for the first bytes of a next request. `None` means the client hung up.
+pub fn Conn.wait_idle(mut c: Conn, ns: u64) -> Option<bool> needs { Wire } {
+    if c.rx.len() > 0 { return .Some(true) }
+    try { if c.sock.read(mut c.rx, READ_BYTES, std.sys.Clock.now() + ns)? > 0 { .Some(true) } else { .None } } catch {
+        std.sys.IoError { kind, .. } => if kind is .TimedOut { .Some(false) } else { .None },
+        _ => .None,
+    }
+}
+
+pub enum BodyResult { Whole { body: Vec<u8> }, TooLarge, Broken }
+
+/// Reads the request's body, at most `max` bytes of it.
+pub fn Conn.read_body(mut c: Conn, r: Request, max: u64) -> BodyResult needs { Wire } {
+    if !c.body_waiting { return .Whole { body: [] } }
+    if !r.chunked && r.content_length > max { return .TooLarge }
+    if r.expect_continue && c.rx.len() == 0 {
+        let sent = try { c.sock.write_all("HTTP/1.1 100 Continue\r\n\r\n", std.sys.Clock.now() + WRITE_TIMEOUT_NS)?; true } catch { _ => false }
+        if !sent { return c.broken() }
+    }
+    if !r.chunked {
+        while c.rx.len() < r.content_length {
+            if !c.fill(std.sys.Clock.now() + BODY_TIMEOUT_NS) { return c.broken() }
+        }
+        let body = std.slice.to_vec(c.rx.view_of()[0..r.content_length])
+        c.rx.consume(r.content_length)
+        c.body_waiting = false
+        return .Whole { body }
+    }
+    let decoder = http.ChunkedDecoder.new()
+    let out = std.bytes.Bytes.new()
+    loop {
+        if c.rx.len() > 0 {
+            let used: u64 = try { decoder.feed_bounded(c.rx.view_of(), mut out, max)? } catch {
+                http.BodyTooLarge { .. } => return .TooLarge,
+                _ => return c.broken(),
+            }
+            c.rx.consume(used)
+        }
+        if decoder.is_done() { break }
+        if !c.fill(std.sys.Clock.now() + BODY_TIMEOUT_NS) { return c.broken() }
+    }
+    c.body_waiting = false
+    .Whole { body: out.into_vec() }
+}
+
+priv fn Conn.broken(mut c: Conn) -> BodyResult { c.keep_alive = false; .Broken }
+
+priv fn Conn.send(mut c: Conn, data: [u8]) -> bool needs { Wire } {
+    let ok = try { c.sock.write_all(data, std.sys.Clock.now() + WRITE_TIMEOUT_NS)?; true } catch { _ => false }
+    if !ok { c.keep_alive = false }
+    ok
+}
+
+priv fn Conn.head(c: Conn, status: u16, headers: Vec<(str, str)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
+    for h in headers { out.push_str("${h.0}: ${h.1}\r\n") }
+    if !c.keep_alive { out.push_str("Connection: close\r\n") }
+    out
+}
+
+/// Sends a complete answer. Returns whether the client took it.
+pub fn Conn.respond(mut c: Conn, status: u16, headers: Vec<(str, str)>, body: [u8]) -> bool needs { Wire } {
+    // An unread body would be taken for the next request.
+    if c.body_waiting { c.keep_alive = false }
+    c.answered = true
+    let out = c.head(status, headers)
+    out.push_str("Content-Length: ${body.len}\r\n\r\n")
+    if !c.head_only { out.push_bytes(body) }
+    c.send(out.view_of())
+}
+
+/// Starts an answer whose length is not known yet.
+pub fn Conn.start_stream(mut c: Conn, status: u16, headers: Vec<(str, str)>) -> bool needs { Wire } {
+    if c.body_waiting || !c.can_chunk { c.keep_alive = false }
+    c.answered = true
+    let out = c.head(status, headers)
+    out.push_str(if c.can_chunk { "Transfer-Encoding: chunked\r\n\r\n" } else { "\r\n" })
+    c.send(out.view_of())
+}
+
+priv fn hex(n: u64) -> str {
+    let out = ""
+    let shift: u64 = 60
+    loop {
+        let digit = (n >> shift) & 15
+        if digit != 0 || !out.is_empty() || shift == 0 { out.push_byte("0123456789abcdef".byte(digit) & 127) }
+        if shift == 0 { return out }
+        shift -= 4
+    }
+}
+
+pub fn Conn.write_piece(mut c: Conn, data: [u8]) -> bool needs { Wire } {
+    // An empty chunk would end the answer.
+    if data.len == 0 || c.head_only { return true }
+    if !c.can_chunk { return c.send(data) }
+    let out = std.bytes.Bytes.with_capacity(data.len + 20)
+    out.push_str("${hex(data.len)}\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+    c.send(out.view_of())
+}
+
+pub fn Conn.end_stream(mut c: Conn) -> bool needs { Wire } {
+    if c.can_chunk && !c.head_only { c.send("0\r\n\r\n") } else { true }
+}
+
+/// Whether the client hung up. Costs about a millisecond when it did not.
+pub fn Conn.is_gone(mut c: Conn) -> bool needs { Wire } {
+    // Bytes of a next request may arrive early. They are kept, up to a limit.
+    if c.rx.len() > READ_BYTES { return false }
+    try { c.sock.read(mut c.rx, READ_BYTES, std.sys.Clock.now() + 1_000_000)? == 0 } catch {
+        std.sys.IoError { kind, .. } => !(kind is .TimedOut),
+        _ => true,
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { Wire } {
+    // Closing with unread bytes makes the kernel send a reset, which can destroy the answer.
+    if c.body_waiting && c.answered {
+        let deadline = std.sys.Clock.now() + DRAIN_NS
+        let seen: u64 = 0
+        while seen < DRAIN_BYTES {
+            c.rx.clear()
+            if !c.fill(deadline) { break }
+            seen += c.rx.len()
+        }
+    }
+    let Conn { sock, .. } = move c
+    http.Socket.close(move sock)
+}

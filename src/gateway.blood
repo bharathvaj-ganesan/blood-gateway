@@ -1,0 +1,245 @@
+/// The state every worker shares, and one request's way through it.
+namespace blood_gateway
+
+pub struct Snapshot {
+    pub config: Config,
+    pub keys: Vec<ApiKey>,
+    pub revision: str,
+}
+
+pub struct Options {
+    pub addr: std.sys.SocketAddr,
+    pub db_path: str,
+    pub admin_token: str,
+    /// Environment variables, for provider keys.
+    pub env: Vec<(str, str)>,
+    pub workers: u64,
+    /// Whether to fetch list prices from models.dev.
+    pub catalog: bool,
+}
+
+pub struct Gateway {
+    pub options: Options,
+    pub snapshot: std.sync.Mutex<Snapshot>,
+    pub live: std.sync.Mutex<Live>,
+    /// List prices by `provider/model`.
+    pub prices: std.sync.Mutex<Map<str, Price>>,
+    pub db: std.sync.Mutex<bsqlite.Database>,
+    /// Finished requests on their way to the log.
+    pub rows: std.sync.Channel<RequestRow>,
+    /// Accepted connections waiting for a worker.
+    pub conns: std.sync.Channel<std.os.Fd>,
+    /// 0 while serving. Then the time at which running streams are cut, on the monotonic clock.
+    pub stop_at: std.sync.Atomic<u64>,
+}
+
+pub const LOG_QUEUE: u64 = 10_000
+
+pub fn Gateway.new(move options: Options, move snapshot: Snapshot, move live: Live, move prices: Map<str, Price>, move db: bsqlite.Database) -> Gateway {
+    Gateway {
+        snapshot: std.sync.Mutex.new(move snapshot),
+        live: std.sync.Mutex.new(move live),
+        prices: std.sync.Mutex.new(move prices),
+        db: std.sync.Mutex.new(move db),
+        rows: std.sync.Channel.new(LOG_QUEUE),
+        conns: std.sync.Channel.new(options.workers),
+        stop_at: std.sync.Atomic.new(0),
+        options,
+    }
+}
+
+pub fn Gateway.close(move gw: Gateway) needs { std.sys.Net, std.sys.Fs } {
+    let Gateway { snapshot, live, prices, db, rows, conns, .. } = move gw
+    let _ = std.sync.Mutex.into_inner(move snapshot)
+    let _ = std.sync.Mutex.into_inner(move live)
+    let _ = std.sync.Mutex.into_inner(move prices)
+    bsqlite.Database.close(std.sync.Mutex.into_inner(move db))
+    let _ = std.sync.Channel.into_vec(move rows)
+    std.sync.Channel.close_drain(move conns) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+pub fn Gateway.stopping(gw: Gateway) -> bool { gw.stop_at.load(.Acquire) != 0 }
+
+/// One client request on its way through the gateway: everything its log row will say, and what it
+/// holds until it finishes.
+pub struct Call {
+    pub row: RequestRow,
+    pub started: u64,
+    /// The format of error answers.
+    pub format: Kind = .OpenAi,
+    pub key: Option<ApiKey> = .None,
+    pub ticket: Ticket = Ticket {},
+    pub body_bytes: u64 = 0,
+    pub input_estimate: u64 = 0,
+    /// Output tokens counted from the events that passed, for providers that report none.
+    pub output_estimate: u64 = 0,
+    pub usage: Option<Usage> = .None,
+    /// The price of the deployment used last.
+    pub price: Option<Price> = .None,
+    /// Bytes reached the client, so nothing can be tried again.
+    pub committed: bool = false,
+    pub cut_short: bool = false,
+    pub first_byte: u64 = 0,
+    /// Headers for the answer.
+    pub headers: Vec<(str, str)> = [],
+    /// The provider's own error answer, which passthrough forwards.
+    pub provider_error: Option<ProviderAnswer> = .None,
+}
+
+pub struct ProviderAnswer { pub status: u16, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+pub fn new_id() -> str needs { std.sys.Random } { random_text(20) ?? "00000000000000000000" }
+
+pub fn Call.new(mode: str, format: Kind, r: Request) -> Call needs { std.sys.Clock, std.sys.Random } {
+    let wall = std.sys.Clock.wall()
+    let id = new_id()
+    let app = ""
+    for i in 0..r.header("x-app-name").len() {
+        let c = r.header("x-app-name").byte(i)
+        if c >= ' ' && c < 127 && app.len() < 100 { app.push_byte(c) }
+    }
+    Call {
+        started: std.sys.Clock.now(),
+        format,
+        headers: id_headers(id),
+        row: RequestRow { id, ts: std.time.format_rfc3339(wall), month: month_of(wall), mode: mode.clone(), path: r.path.clone(), app: app.trim().clone() },
+    }
+}
+
+/// The request's id under the names client libraries show in their errors.
+pub fn id_headers(id: str) -> Vec<(str, str)> {
+    [("X-Gateway-Request-Id", id.clone()), ("X-Request-Id", id.clone()), ("Request-Id", id.clone())]
+}
+
+pub fn set_header(mut headers: Vec<(str, str)>, name: str, value: str) {
+    // Header text must stay on one line, whatever a model name or a provider says.
+    let safe = ""
+    for i in 0..value.len() { if value.byte(i) >= ' ' && value.byte(i) < 127 { safe.push_byte(value.byte(i) & 127) } }
+    for i in 0..headers.len() { if headers[i].0 == name { headers[i].1 = safe; return } }
+    headers.push((name.clone(), safe))
+}
+
+/// The key a client presented. OpenAI's libraries send `Authorization`, Anthropic's `x-api-key`,
+/// and Gemini's `x-goog-api-key` or `?key=`.
+pub fn presented_key(r: Request, in_query: bool) -> str {
+    let auth = r.header("authorization")
+    if auth.len() > 7 && ascii_lower(auth[0..7]) == "bearer " { return auth[7..auth.len()].trim().clone() }
+    for name in ["x-api-key", "x-goog-api-key"] {
+        let v = r.header(name)
+        if !v.is_empty() { return v }
+    }
+    if in_query { query_value(r.query, "key") } else { "" }
+}
+
+/// Finds out who is asking.
+pub fn Gateway.authenticate(gw: Gateway, mut call: Call, r: Request, in_query: bool) -> ApiKey needs { std.sys.Clock } fails { Refusal } {
+    let presented = presented_key(r, in_query)
+    let now = std.sys.Clock.wall()
+    let key = gw.snapshot.with { mut s => check_key(s.keys, presented, now)? }
+    call.row.key_id = key.id.clone()
+    call.key = .Some(key.clone())
+    key
+}
+
+/// Reads the body under the key's size limit and the gateway's limit on bodies held in memory.
+pub fn Gateway.take_body(gw: Gateway, mut conn: Conn, mut call: Call, r: Request, key: ApiKey) -> Vec<u8> needs { Io } fails { Refusal } {
+    let max = key.limits.max_body_bytes
+    let max_held = gw.snapshot.with { mut s => s.config.max_inflight_bytes }
+    // Memory is held before the body is read. A chunked body does not say its size, so it holds
+    // the most it may take.
+    let expected = if r.chunked { max } else { r.content_length }
+    if expected > max { fail too_large(max) }
+    gw.live.with { mut l => l.hold_body(expected, max_held)? }
+    call.body_bytes = expected
+    match conn.read_body(r, max) {
+        .Whole { body } => {
+            call.input_estimate = tokens_of_bytes(body.len())
+            body
+        },
+        .TooLarge => fail too_large(max),
+        .Broken => fail refuse(400, "invalid_request_error", "could not read the request body"),
+    }
+}
+
+priv fn too_large(max: u64) -> Refusal {
+    let size = if max >= 1_048_576 { "${max / 1_048_576} MiB" } else { "$max bytes" }
+    refuse(413, "request_too_large", "request body too large: the limit for this key is $size")
+}
+
+/// The price of `d` when the provider does not report one: the configured price, then the list
+/// price. The second value names the source.
+pub fn Gateway.price_of(gw: Gateway, provider: str, upstream: str, configured: Option<Price>) -> (Option<Price>, str) {
+    if configured.is_some() { return (configured, "config") }
+    let listed: Option<Price> = gw.prices.with { mut p => p.lookup_str("$provider/$upstream") }
+    if listed.is_some() { (listed, "catalog") } else { (.None, "none") }
+}
+
+/// Applies the key's limits, holding the tokens and money the request may use.
+pub fn Gateway.admit(gw: Gateway, mut call: Call, key: ApiKey, max_tokens: Option<u64>, targets: Vec<Deployment>) needs { std.sys.Clock } fails { Refusal } {
+    let output = max_tokens ?? 1024
+    let guess = Usage { input: call.input_estimate, output }
+    let nano: u64 = 0
+    if key.budget_nano > 0 {
+        for i in 0..targets.len() {
+            let (price, _) = gw.price_of(targets[i].provider, targets[i].target.model, targets[i].price)
+            if price is .Some(p) { nano = std.num.max(nano, p.cost_nano(guess)) }
+        }
+    }
+    let now = std.sys.Clock.now()
+    call.ticket = gw.live.with { mut l => l.admit(key, guess.input + output, nano, now, call.row.month)? }
+}
+
+/// Ends a request: gives back what it held, charges the key and queues the log row.
+pub fn Gateway.finish(gw: Gateway, mut call: Call, status: u16) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    call.row.status = status
+    call.row.total_ms = now.saturating_sub(call.started) / 1_000_000
+    if call.first_byte > 0 { call.row.first_byte_ms = call.first_byte.saturating_sub(call.started) / 1_000_000 }
+    let u = Usage {}
+    if call.usage is .Some(reported) {
+        u = reported
+        // A stream that was cut reports its input, but not what it had produced by then.
+        if call.cut_short && u.output < call.output_estimate { u.output = call.output_estimate; u.estimated = true }
+    } else if status < 300 || call.output_estimate > 0 {
+        u = Usage { input: call.input_estimate, output: call.output_estimate, estimated: true }
+    }
+    call.row.usage = u
+    if u.cost_nano > 0 {
+        call.row.cost_nano = u.cost_nano
+        call.row.price_source = "provider"
+    } else if !u.is_zero() {
+        let (price, source) = gw.price_of(call.row.provider, call.row.upstream, call.price)
+        if price is .Some(p) { call.row.cost_nano = p.cost_nano(u) }
+        call.row.price_source = source
+    }
+    let route = gw.metric_route(call.row)
+    let kept = call.key.is_some()
+    let dropped = false
+    if kept { dropped = !(gw.rows.try_send(call.row.clone()) is .Ok(_)) }
+    gw.live.with { mut l =>
+        if call.key is .Some(k) { l.settle(k, call.ticket, u.input + u.output, call.row.cost_nano) }
+        l.free_body(call.body_bytes)
+        let labels = "mode=\"${call.row.mode}\",route=\"$route\",provider=\"${call.row.provider}\""
+        l.count("gateway_requests_total{$labels,status=\"$status\"}", 1)
+        l.count("gateway_request_milliseconds_total{$labels}", call.row.total_ms)
+        l.count("gateway_tokens_total{route=\"$route\",kind=\"input\"}", u.input)
+        l.count("gateway_tokens_total{route=\"$route\",kind=\"output\"}", u.output)
+        l.count("gateway_cost_nanodollars_total{route=\"$route\"}", call.row.cost_nano)
+        if dropped { l.count("gateway_log_rows_dropped_total", 1) }
+    }
+    call.ticket = Ticket {}
+    call.body_bytes = 0
+}
+
+/// The route label for metrics. Clients can send any text as a model name, so only configured
+/// names become labels.
+priv fn Gateway.metric_route(gw: Gateway, row: RequestRow) -> str {
+    let known = gw.snapshot.with { mut s => s.config.route_index(row.route).is_some() || s.config.model_index(row.route).is_some() }
+    if known { return row.route.clone() }
+    if row.provider.is_empty() { "other" } else { row.provider.clone() }
+}
+
+pub fn Call.note_error(mut call: Call, kind: str, message: str) {
+    call.row.error_type = kind.clone()
+    call.row.error_message = short_text(message, 300)
+}

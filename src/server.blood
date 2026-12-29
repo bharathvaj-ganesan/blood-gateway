@@ -1,0 +1,404 @@
+/// The gateway's routes: which path does what, and what a client is told when something is wrong.
+namespace blood_gateway
+
+/// An idle connection is kept for five seconds, in slices.
+priv const IDLE_SLICE_NS: u64 = 100_000_000
+priv const IDLE_SLICES: u64 = 50
+
+/// Serves one connection until it closes.
+pub fn serve_connection(gw: Gateway, move fd: std.os.Fd) needs { Io, std.sys.Fs } {
+    let sock = try { http.Socket.from_fd(move fd)? } catch { std.sys.IoError { .. } => return }
+    let conn = Conn.new(move sock)
+    defer Conn.close(move conn)
+    while conn.next_request() is .Some(r) {
+        // Others are waiting for a worker, so this client does not keep one to itself.
+        if gw.stopping() || gw.conns.len() > 0 { conn.keep_alive = false }
+        handle(gw, mut conn, r)
+        if !conn.keep_alive { return }
+        // Between requests the worker is lent, not given: it leaves as soon as someone else waits.
+        let quiet: u64 = 0
+        loop {
+            let .Some(ready) = conn.wait_idle(IDLE_SLICE_NS) else { return }
+            if ready { break }
+            quiet += 1
+            if quiet >= IDLE_SLICES || gw.conns.len() > 0 || gw.stopping() { return }
+        }
+    }
+}
+
+priv fn handle(gw: Gateway, mut conn: Conn, r: Request) needs { Io, std.sys.Fs } {
+    // `OPTIONS *` and `CONNECT host:port` name no path.
+    if !r.path.starts_with("/") { return not_found(mut conn, .OpenAi, "no such route") }
+    let post = r.method == "POST"
+    let get = r.method == "GET" || r.method == "HEAD"
+    match r.path {
+        "/health" => reply_json(mut conn, 200, "{\"status\":\"ok\"}"),
+        "/" | "/backstage" => { let _ = conn.respond(302, [("Location", "/backstage/")], "") },
+        "/v1/chat/completions" => if post { chat(gw, mut conn, r, .OpenAi) } else { wrong_method(mut conn, r, "POST") },
+        "/v1/messages" => if post { chat(gw, mut conn, r, .Anthropic) } else { wrong_method(mut conn, r, "POST") },
+        "/v1/messages/count_tokens" => if post { count_tokens(gw, mut conn, r) } else { wrong_method(mut conn, r, "POST") },
+        "/v1/embeddings" => if post { embeddings(gw, mut conn, r) } else { wrong_method(mut conn, r, "POST") },
+        "/v1/models" => if get { models(gw, mut conn, r) } else { wrong_method(mut conn, r, "GET") },
+        _ => if r.path.starts_with("/backstage/") {
+            admin(gw, mut conn, r)
+        } else if r.path.starts_with("/v1/") {
+            unknown_v1(mut conn, r)
+        } else {
+            passthrough(gw, mut conn, r)
+        },
+    }
+}
+
+pub fn reply_json(mut conn: Conn, status: u16, body: str) needs { Io } {
+    let _ = conn.respond(status, [("Content-Type", "application/json")], body)
+}
+
+priv fn not_found(mut conn: Conn, format: Kind, message: str) needs { Io } {
+    reply_json(mut conn, 404, error_body(format, 404, "not_found_error", message, ""))
+}
+
+priv fn wrong_method(mut conn: Conn, r: Request, allowed: str) needs { Io } {
+    let body = error_body(.OpenAi, 405, "invalid_request_error", "${r.method} ${r.path} is not supported; use $allowed", "")
+    let _ = conn.respond(405, [("Content-Type", "application/json"), ("Allow", allowed.clone())], body)
+}
+
+priv fn unknown_v1(mut conn: Conn, r: Request) needs { Io } {
+    let rest = r.path[4..r.path.len()].clone()
+    if doubled_v1(mut conn, r, rest) { return }
+    if rest.starts_with("messages/") {
+        return not_found(mut conn, .Anthropic, "the gateway has no /v1/$rest; for Anthropic's own API use the passthrough prefix: /anthropic/v1/$rest")
+    }
+    not_found(mut conn, .OpenAi, "the gateway has no /v1/$rest; it serves POST /v1/chat/completions, POST /v1/messages, POST /v1/embeddings and GET /v1/models. For another endpoint of a provider's API use its passthrough prefix, such as /openai/v1/$rest")
+}
+
+/// A client library that adds `/v1` itself was given a base URL that already ends in it.
+priv fn doubled_v1(mut conn: Conn, r: Request, rest: str) -> bool needs { Io } {
+    if !rest.starts_with("v1/") { return false }
+    let format: Kind = if rest.starts_with("v1/messages") { .Anthropic } else { .OpenAi }
+    not_found(mut conn, format, "no route ${r.path}: the path has /v1 twice; remove /v1 from the end of your base URL (Anthropic libraries and Claude Code add it themselves)")
+    true
+}
+
+/// Answers a refused request and records it.
+priv fn answer_refusal(gw: Gateway, mut conn: Conn, mut call: Call, f: Refusal) needs { Io } {
+    call.note_error(f.kind, f.message)
+    if f.retry_after_ms > 0 { set_header(mut call.headers, "Retry-After", "${(f.retry_after_ms + 999) / 1000}") }
+    if f.last_word { set_header(mut call.headers, "X-Should-Retry", "false") }
+    set_header(mut call.headers, "Content-Type", "application/json")
+    gw.live.with { mut l => l.count("gateway_refused_total{reason=\"${f.kind}\"}", 1) }
+    // Finished first: a client that asks again at once must find its slot free.
+    gw.finish(mut call, f.status)
+    let _ = conn.respond(f.status, call.headers, error_body(call.format, f.status, f.kind, f.message, call.row.id))
+}
+
+/// Ends a call after the attempt loop. If nothing reached the client yet, it gets the error.
+priv fn settle(gw: Gateway, mut conn: Conn, mut call: Call, outcome: Option<Failure>) needs { Io } {
+    let .Some(f) = outcome else { return gw.finish(mut call, 200) }
+    let status = if f.status < 400 { 502 } else { f.status }
+    let message = f.message.clone()
+    if f.class is .UpstreamAuth && f.status < 500 {
+        // The gateway's own key was refused. A 401 would make the client doubt its key instead.
+        status = 502
+        message = "the provider ${quoted(call.row.provider)} refused the gateway's API key (${f.status}: ${f.message})"
+    }
+    call.note_error(f.class.text(), message)
+    if f.class is .ClientCanceled { conn.keep_alive = false; return gw.finish(mut call, 499) }
+    if call.committed { return gw.finish(mut call, 200) }
+    if call.row.mode == "passthrough" {
+        if call.provider_error is .Some(p) {
+            let headers = p.headers.clone()
+            for h in call.headers { set_header(mut headers, h.0, h.1) }
+            gw.finish(mut call, p.status)
+            let _ = conn.respond(p.status, headers, p.body)
+            return
+        }
+    }
+    if f.retry_after_ms > 0 { set_header(mut call.headers, "Retry-After", "${(f.retry_after_ms + 999) / 1000}") }
+    if f.last_word { set_header(mut call.headers, "X-Should-Retry", "false") }
+    set_header(mut call.headers, "Content-Type", "application/json")
+    gw.finish(mut call, status)
+    let _ = conn.respond(status, call.headers, error_body(call.format, status, f.class.text(), message, call.row.id))
+}
+
+/// What a model name leads to: the name to report, every name of the same model, and its routes.
+pub struct Resolved { pub name: str, pub names: Vec<str>, pub chain: Vec<Route> }
+
+pub fn Gateway.resolve(gw: Gateway, format: Kind, model: str) -> Resolved fails { Refusal } {
+    gw.snapshot.with { mut s =>
+        let name = model.clone()
+        let chain = s.config.chain(name)
+        if chain.len() == 0 && format is .Anthropic && !name.contains("/") {
+            // Claude Code's own model names work without any setting.
+            name = "anthropic/$model"
+            chain = s.config.chain(name)
+        }
+        if chain.len() == 0 { fail refuse(404, "model_not_found", unknown_model(s.config, model)) }
+        Resolved { names: s.config.same_model(name), name, chain }
+    }
+}
+
+priv fn unknown_model(c: Config, name: str) -> str {
+    let providers: Vec<str> = []
+    for i in 0..c.providers.len() { if c.providers[i].problem.is_empty() { providers.push(c.providers[i].name.clone()) } }
+    if providers.len() == 0 {
+        return "unknown model ${quoted(name)}: no provider has a key yet; set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY, or configure a provider"
+    }
+    let known: Vec<str> = []
+    for i in 0..c.routes.len() { known.push(c.routes[i].name.clone()) }
+    for i in 0..c.models.len() { known.push(c.models[i].name.clone()) }
+    if known.len() > 10 { known.truncate(10); known.push("...") }
+    let hint = if known.len() > 0 { " or one of: ${std.text.join(known, ", ")}" } else { "" }
+    "unknown model ${quoted(name)}: use provider/model (providers: ${std.text.join(providers, ", ")})$hint"
+}
+
+priv fn as_refusal(e: BadRequest) -> Refusal { refuse(400, "invalid_request_error", e.message) }
+
+// The unified API
+
+priv fn chat(gw: Gateway, mut conn: Conn, r: Request, format: Kind) needs { Io } {
+    let call = Call.new("unified", format, r)
+    let outcome: Option<Failure> = try {
+        let key = gw.authenticate(mut call, r, false)?
+        let body = gw.take_body(mut conn, mut call, r, key)?
+        let size = body.len()
+        let request = try { read_chat(format, move body, r.header("anthropic-beta"))? } catch { BadRequest { message } => fail refuse(400, "invalid_request_error", message) }
+        // Image data is not text: counting it as tokens would hold far too much.
+        call.input_estimate = tokens_of_bytes(size.saturating_sub(request.image_bytes)) + if request.has_images { 1500 } else { 0 }
+        call.row.route = short_text(request.model, 200)
+        call.row.stream = request.stream
+        let to = gw.resolve(format, request.model)?
+        call.row.route = to.name.clone()
+        if !key.allows(to.names) { fail not_allowed(key, to.name) }
+        gw.admit(mut call, key, request.max_tokens, to.chain[0].targets)?
+        gw.run(mut conn, mut call, Job.Chat { request }, to.chain)
+    } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
+    settle(gw, mut conn, mut call, outcome)
+}
+
+priv fn model_in(body: [u8]) -> str fails { Refusal } {
+    let doc = try { std.json.Doc.parse_bytes(body)? } catch { std.json.Bad { .. } => fail refuse(400, "invalid_request_error", "body is not valid JSON") }
+    let model = json_text(doc.root(), "model")
+    if model.is_empty() { fail refuse(400, "invalid_request_error", "model is required") }
+    model
+}
+
+priv fn embeddings(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
+    let call = Call.new("unified", .OpenAi, r)
+    let outcome: Option<Failure> = try {
+        let key = gw.authenticate(mut call, r, false)?
+        let body = gw.take_body(mut conn, mut call, r, key)?
+        let model = model_in(body)?
+        let to = gw.resolve(.OpenAi, model)?
+        call.row.route = to.name.clone()
+        if !key.allows(to.names) { fail not_allowed(key, to.name) }
+        gw.admit(mut call, key, .Some(0), to.chain[0].targets)?
+        gw.run(mut conn, mut call, Job.Embed { body, model }, to.chain)
+    } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
+    settle(gw, mut conn, mut call, outcome)
+}
+
+/// Sizes a prompt, as Claude Code asks for. Anthropic counts for its own models; for others the
+/// answer is an estimate. It costs nothing, so it is neither limited nor logged.
+priv fn count_tokens(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
+    let call = Call.new("unified", .Anthropic, r)
+    let answer: Option<(u16, Vec<u8>)> = try {
+        let key = gw.authenticate(mut call, r, false)?
+        let body = gw.take_body(mut conn, mut call, r, key)?
+        let to = gw.resolve(.Anthropic, model_in(body)?)?
+        if !key.allows(to.names) { fail not_allowed(key, to.name) }
+        if to.chain[0].targets.len() > 0 && to.chain[0].targets[0].target.kind is .Anthropic {
+            try { .Some(ask_count(r, to.chain[0].targets[0], body)?) } catch { _ => .None }
+        } else {
+            .None
+        }
+    } catch { refusal => {
+        gw.live.with { mut l => l.free_body(call.body_bytes) }
+        set_header(mut call.headers, "Content-Type", "application/json")
+        let _ = conn.respond(refusal.status, call.headers, error_body(.Anthropic, refusal.status, refusal.kind, refusal.message, call.row.id))
+        return
+    } }
+    gw.live.with { mut l => l.free_body(call.body_bytes) }
+    set_header(mut call.headers, "Content-Type", "application/json")
+    match answer {
+        .Some(a) => { let _ = conn.respond(a.0, call.headers, a.1) },
+        .None => { let _ = conn.respond(200, call.headers, "{\"input_tokens\":${call.input_estimate}}") },
+    }
+}
+
+priv fn ask_count(r: Request, d: Deployment, body: Vec<u8>) -> (u16, Vec<u8>) needs { Io } fails { Failure } {
+    let doc = try { std.json.Doc.parse_bytes(body)? } catch { std.json.Bad { .. } => return (400, []) }
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    for name in ["anthropic-version", "anthropic-beta"] { if !r.header(name).is_empty() { headers.push((name.clone(), r.header(name))) } }
+    let quick = d.clone()
+    quick.timeouts = Timeouts { connect_ms: 10_000, headers_ms: 30_000, idle_ms: 30_000, total_ms: 30_000 }
+    let s = open(quick, .Post, "${d.target.base_url}/v1/messages/count_tokens", headers, rewrite_object(doc.root(), [("model", quoted(d.target.model))], []))?
+    defer http.HttpStream.close(move s)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let piece: Option<Vec<u8>> = try { s.next_chunk()? } catch { _ => fail Failure { status: 502, class: .Unavailable, message: "no count" } }
+        let .Some(p) = piece else { break }
+        out.push_bytes(p)
+        if out.len() > 65_536 { break }
+    }
+    (s.status(), out.into_vec())
+}
+
+/// Lists the names a key may use: routes, models, and the listed models of providers with a key.
+/// Each entry has the fields of both OpenAI's and Anthropic's lists.
+priv fn models(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
+    let key = try {
+        let presented = presented_key(r, false)
+        let now = std.sys.Clock.wall()
+        gw.snapshot.with { mut s => check_key(s.keys, presented, now)? }
+    } catch { Refusal { status, kind, message, .. } => return reply_json(mut conn, status, error_body(.OpenAi, status, kind, message, "")) }
+    let listed: Vec<str> = gw.prices.with { mut p => p.keys() }
+    listed.sort()
+    let names: Vec<str> = gw.snapshot.with { mut s =>
+        let all: Vec<str> = []
+        for i in 0..s.config.routes.len() { all.push(s.config.routes[i].name.clone()) }
+        for i in 0..s.config.models.len() { all.push(s.config.models[i].name.clone()) }
+        for n in listed {
+            if s.config.provider_index(n[0..n.find("/") ?? 0]) is .Some(i) { if s.config.providers[i].problem.is_empty() { all.push(n.clone()) } }
+        }
+        let out: Vec<str> = []
+        for n in all { if key.allows(s.config.same_model(n)) { out.push(n.clone()) } }
+        out
+    }
+    let items = ""
+    for i in 0..names.len() {
+        if i > 0 { items.push(",") }
+        items.push("{\"id\":${quoted(names[i])},\"object\":\"model\",\"created\":0,\"owned_by\":\"gateway\",\"type\":\"model\",\"display_name\":${quoted(names[i])},\"created_at\":\"1970-01-01T00:00:00Z\"}")
+    }
+    reply_json(mut conn, 200, "{\"object\":\"list\",\"data\":[$items],\"has_more\":false}")
+}
+
+// Passthrough: a provider's own API, with the key replaced
+
+priv const FORWARDED: [str; 9] = [
+    "content-type", "accept", "anthropic-version", "anthropic-beta", "openai-beta", "openai-organization", "openai-project",
+    "user-agent", "idempotency-key",
+]
+
+priv fn passthrough(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
+    let slash = r.path.find_from("/", 1) ?? r.path.len()
+    let name = r.path[1..slash].clone()
+    let path = if slash < r.path.len() { r.path[slash + 1..r.path.len()].clone() } else { "" }
+    let found: Option<(u64, Kind)> = gw.snapshot.with { mut s =>
+        match s.config.passthrough_provider(name) { .Some(i) => .Some((i, s.config.providers[i].kind)), .None => .None }
+    }
+    let .Some(p) = found else {
+        for word in ["chat", "completions", "messages", "embeddings", "models", "responses"] {
+            if name == word {
+                let host = r.header("host")
+                return not_found(mut conn, if name == "messages" { .Anthropic } else { .OpenAi }, "no route ${r.path}; did you mean /v1${r.path}? Set your library's base URL to http://$host/v1 (OpenAI) or http://$host (Anthropic)")
+            }
+        }
+        return not_found(mut conn, .OpenAi, "no provider named ${quoted(name)}; the unified API is under /v1/, and a provider's own API under /{provider}/")
+    }
+    if path.starts_with("v1/v1/") { let _ = doubled_v1(mut conn, r, path[3..path.len()]); return }
+    let (pi, kind) = p
+    let call = Call.new("passthrough", kind, r)
+    let outcome: Option<Failure> = try {
+        let key = gw.authenticate(mut call, r, kind is .Gemini)?
+        let low = ascii_lower(r.path)
+        if low.contains("/../") || low.ends_with("/..") || low.contains("%2e") || low.contains("%2f") {
+            fail refuse(400, "invalid_request_error", "the path may not contain dot segments or encoded slashes")
+        }
+        let body = gw.take_body(mut conn, mut call, r, key)?
+        let look = peek(kind, path, body)
+        call.row.route = short_text(look.model, 200)
+        call.row.upstream = look.model.clone()
+        call.row.stream = look.stream
+        let route: Option<(Route, Vec<str>, bool)> = gw.snapshot.with { mut s =>
+            // The configuration may have changed since the provider was looked up.
+            match s.config.passthrough_provider(name) {
+                .Some(i) => .Some((s.config.pass_route(i, look.model), s.config.same_model("${s.config.providers[i].name}/${look.model}"), s.config.providers[i].no_stream_options)),
+                .None => .None,
+            }
+        }
+        let .Some(to) = route else { fail refuse(404, "not_found_error", "no provider named ${quoted(name)}") }
+        call.row.provider = to.0.name.clone()
+        if key.models.is_some() {
+            // Without a model the request cannot be checked, so a limited key may not send it.
+            if look.model.is_empty() && !key.allows([]) { fail not_allowed(key, "a request that names no model") }
+            if !key.allows(to.1) { fail not_allowed(key, to.1[0]) }
+        }
+        gw.admit(mut call, key, look.max_tokens, to.0.targets)?
+        let ask_usage = kind is .OpenAi && look.stream && path.ends_with("chat/completions") && !to.2
+        if look.in_body && (ask_usage || key.models.is_some()) { body = rewrite_native(body, look.model, ask_usage) }
+        let headers: Vec<(str, str)> = []
+        for h in r.headers {
+            if h.0.starts_with("x-stainless-") { headers.push(h.clone()) }
+            for f in FORWARDED { if f == h.0 { headers.push(h.clone()) } }
+        }
+        let base = if to.0.targets.len() > 0 { to.0.targets[0].target.base_url.clone() } else { "" }
+        gw.run(mut conn, mut call, Job.Pass { method: method_of(r.method), target: join_url(base, path, r.query, kind), headers, body, kind }, [to.0])
+    } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
+    settle(gw, mut conn, mut call, outcome)
+}
+
+priv fn method_of(name: str) -> http.Method {
+    match name {
+        "GET" => .Get, "HEAD" => .Head, "PUT" => .Put, "DELETE" => .Delete, "PATCH" => .Patch, "OPTIONS" => .Options, _ => .Post,
+    }
+}
+
+/// What a native request says about itself. Gemini puts the model and streaming in the path.
+@derive(Eq, Show)
+pub struct Peek { pub model: str = "", pub stream: bool = false, pub max_tokens: Option<u64> = .None, pub in_body: bool = false }
+
+pub fn peek(kind: Kind, path: str, body: [u8]) -> Peek {
+    let out = Peek {}
+    let doc: Option<std.json.Doc> = if body.len > 0 && body[0] == '{' { try { .Some(std.json.Doc.parse_bytes(body)?) } catch { std.json.Bad { .. } => .None } } else { .None }
+    if doc is .Some(parsed) {
+        let root = parsed.root()
+        out.model = json_text(root, "model")
+        out.in_body = !out.model.is_empty()
+        out.stream = json_bool(root, "stream")
+        for name in ["max_completion_tokens", "max_tokens", "max_output_tokens"] {
+            if out.max_tokens.is_none() { if json_u64(root, name) is .Some(n) { out.max_tokens = .Some(sane_count(n)) } }
+        }
+    }
+    if kind is .Gemini {
+        let at = path.find("models/") ?? path.len()
+        if at < path.len() {
+            let rest = path[at + 7..path.len()].clone()
+            let colon = rest.find(":") ?? rest.len()
+            let model = ""
+            std.enc.push_percent_decode_lossy(mut model, rest[0..colon])
+            // An encoded colon would hide the model's real name from the key's model list.
+            let inner = model.find(":") ?? model.len()
+            out.model = model[0..inner].clone()
+            out.stream = rest.contains("streamGenerateContent") || inner < model.len()
+            out.in_body = false
+        }
+    }
+    out
+}
+
+/// Writes the model once, so that a repeated key cannot name another, and asks for the usage event.
+priv fn rewrite_native(body: [u8], model: str, ask_usage: bool) -> Vec<u8> {
+    let doc = try { std.json.Doc.parse_bytes(body)? } catch { std.json.Bad { .. } => return std.slice.to_vec(body) }
+    let set: Vec<(str, str)> = [("model", quoted(model))]
+    if ask_usage {
+        let options = "{\"include_usage\":true}"
+        if doc.root().get("stream_options") is .Some(o) { if o.is_object() { options = std.text.from_utf8_lossy(rewrite_object(o, [("include_usage", "true")], [])) } }
+        set.push(("stream_options", options))
+    }
+    rewrite_object(doc.root(), set, [])
+}
+
+/// Appends the client's path to the provider's base URL. When the base already ends with the
+/// path's first part (`.../v1` and `v1/chat/completions`), it is written once.
+pub fn join_url(base: str, path: str, query: str, kind: Kind) -> str {
+    let first = path[0..path.find("/") ?? path.len()].clone()
+    let end = base.len()
+    if !first.is_empty() && base.ends_with("/$first") { end = base.len() - first.len() - 1 }
+    let kept: Vec<str> = []
+    for part in query.split("&") {
+        // The client's key must not travel to the provider.
+        if !part.is_empty() && !(kind is .Gemini && (part.starts_with("key=") || part == "key")) { kept.push(part.clone()) }
+    }
+    let url = "${base[0..end]}/$path"
+    if kept.len() > 0 { "$url?${std.text.join(kept, "&")}" } else { url }
+}

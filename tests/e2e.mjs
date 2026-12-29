@@ -1,0 +1,375 @@
+// End-to-end tests: the real binary against a mock provider. Needs Node 20 or later, no packages.
+//   node tests/e2e.mjs ./blood_gateway
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import assert from "node:assert/strict";
+
+const BIN = resolve(process.argv[2] ?? "./blood_gateway");
+const only = process.argv[3];
+const dir = mkdtempSync(join(tmpdir(), "blood-gateway-"));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const until = async (what, check, ms = 5000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { const v = await check(); if (v) return v; await sleep(25); }
+  throw new Error("timed out waiting for " + what);
+};
+
+// The mock provider. The model name says how it behaves.
+const seen = [];
+const hits = {};
+let aborted = 0;
+const chunk = (text, finish = null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "real", choices: [{ index: 0, delta: text ? { content: text } : {}, finish_reason: finish }] })}\n\n`;
+const usageChunk = `data: {"id":"x","model":"real","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4}}\n\n`;
+const mock = http.createServer((req, res) => {
+  const parts = [];
+  req.on("data", d => parts.push(d));
+  req.on("end", async () => {
+    const body = Buffer.concat(parts).toString();
+    let json = {};
+    try { json = JSON.parse(body); } catch {}
+    const model = json.model ?? "";
+    seen.push({ url: req.url, method: req.method, headers: req.headers, body, json });
+    hits[model] = (hits[model] ?? 0) + 1;
+    const send = (status, value, headers = {}) => { res.writeHead(status, { "content-type": "application/json", ...headers }); res.end(typeof value === "string" ? value : JSON.stringify(value)); };
+    if (model === "bad-key") return send(401, { error: { message: "Incorrect API key" } });
+    if (model === "limited") return send(429, { error: { message: "slow down" } }, { "retry-after": "30" });
+    if (model === "down") return send(500, { error: { message: "oops" } });
+    if (model === "flaky" && hits[model] % 2 === 1) return send(503, { error: { message: "try later" } });
+    if (model === "wrong") return send(400, { error: { message: "no such parameter: foo" } });
+    if (model === "redirect") { res.writeHead(302, { location: "http://169.254.169.254/" }); return res.end(); }
+    if (model === "slow-start") await sleep(2500);
+    if (req.url.includes("count_tokens")) return send(200, { input_tokens: 77 });
+    if (req.url.includes("/embeddings")) return send(200, { object: "list", model: "real", data: [{ embedding: [0.25] }], usage: { prompt_tokens: 3, total_tokens: 3 } });
+    if (req.url.includes(":streamGenerateContent")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: {"candidates":[{"content":{"parts":[{"text":"Hel"}]}}]}\r\n\r\n`);
+      return res.end(`data: {"candidates":[{"content":{"parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}\r\n\r\n`);
+    }
+    if (req.url.includes(":generateContent")) return send(200, { candidates: [{ content: { parts: [{ text: "Hello" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2 } });
+    if (req.url.endsWith("/v1/messages")) {
+      if (!json.stream) return send(200, { id: "msg_1", type: "message", role: "assistant", model: "real", content: [{ type: "text", text: "Hello" }], stop_reason: "end_turn", usage: { input_tokens: 8, output_tokens: 2 } });
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const ev = (type, rest) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...rest })}\n\n`);
+      ev("message_start", { message: { id: "msg_1", model: "real", role: "assistant", content: [], usage: { input_tokens: 8, output_tokens: 1 } } });
+      ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+      ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "Hello" } });
+      ev("content_block_stop", { index: 0 });
+      ev("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } });
+      ev("message_stop", {});
+      return res.end();
+    }
+    if (!json.stream) return send(200, { id: "x", object: "chat.completion", model: "real", choices: [{ index: 0, message: { role: "assistant", content: "Hello" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 4 } }, { "x-provider": "mock", "set-cookie": "a=b" });
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (model === "error-first" && hits[model] % 2 === 1) return res.end(`data: {"error":{"message":"overloaded"}}\n\n`);
+    if (model === "endless" || model === "long") {
+      let n = 0;
+      const t = setInterval(() => { res.write(chunk("t" + n++)); if (model === "long" && n === 30) { clearInterval(t); res.write(chunk("", "stop")); res.end("data: [DONE]\n\n"); } }, 50);
+      res.on("close", () => { clearInterval(t); if (!res.writableEnded) aborted++; });
+      return;
+    }
+    if (model === "silent") { res.write(chunk("one")); res.on("close", () => { if (!res.writableEnded) aborted++; }); return; }
+    res.write(chunk("Hel"));
+    if (model === "cut") { await sleep(30); return res.destroy(); }
+    await sleep(model === "paced" ? 400 : 5);
+    res.write(chunk("lo"));
+    if (json.stream_options?.include_usage) { res.write(chunk("", "stop")); res.write(usageChunk); } else res.write(chunk("", "stop"));
+    res.end("data: [DONE]\n\n");
+  });
+});
+await new Promise(r => mock.listen(0, "127.0.0.1", r));
+const MOCK = `http://127.0.0.1:${mock.address().port}`;
+
+const freePort = () => new Promise(r => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
+const PORT = await freePort();
+const URL_ = `http://127.0.0.1:${PORT}`;
+const env = { PATH: process.env.PATH, GATEWAY_ADDR: `127.0.0.1:${PORT}`, GATEWAY_DB: join(dir, "test.db"), GATEWAY_PRICES: "off", MOCK_KEY: "sk-mock", GATEWAY_WORKERS: "128" };
+const cli = (...args) => execFileSync(BIN, args, { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+const provider = (name, kind, base, more = {}) => ({ name, kind, base_url: MOCK + base, keys: ["env:MOCK_KEY"], allow_private: true, ...more });
+const quick = { max_attempts: 3, backoff_base: "5ms", backoff_max: "20ms" };
+const config = {
+  auto_providers: false,
+  providers: [
+    provider("oai", "openai_compatible", "/v1"), provider("oai2", "openai_compatible", "/v1"), provider("oai3", "openai_compatible", "/v1"),
+    provider("ant", "anthropic", ""), provider("gem", "gemini", ""),
+    provider("brief", "openai_compatible", "/v1", { timeouts: { idle: "1500ms" } }),
+    { name: "gone", kind: "openai_compatible", base_url: "http://127.0.0.1:1/v1", keys: ["env:MOCK_KEY"], allow_private: true },
+    { name: "guarded", kind: "openai_compatible", base_url: "https://127.0.0.1:1/v1", keys: ["env:MOCK_KEY"] },
+  ],
+  models: [
+    { name: "priced", provider: "oai", upstream_model: "ok", price: { input_per_mtok: 1000, output_per_mtok: 1000 } },
+    { name: "texty", provider: "oai", upstream_model: "ok-text", caps: { vision: false } },
+  ],
+  routes: {
+    flaky: { deployments: [{ model: "oai/flaky" }], retry: quick },
+    "error-first": { deployments: [{ model: "oai/error-first" }], retry: quick },
+    backup: { deployments: [{ model: "oai2/limited" }], fallback: ["ant/claude"], retry: quick },
+    failing: { deployments: [{ model: "oai3/down" }], retry: quick },
+    unplugged: { deployments: [{ model: "gone/x" }], fallback: ["oai/ok"], fallback_on: ["connect"], retry: { ...quick, max_attempts: 1 } },
+  },
+  passthrough: { openai: "oai" },
+};
+writeFileSync(join(dir, "config.json"), JSON.stringify(config));
+
+let server, log = "";
+const start = async () => {
+  server = spawn(BIN, ["serve"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  server.stderr.on("data", d => { log += d; });
+  server.ended = new Promise(r => server.on("exit", (code, signal) => r({ code, signal })));
+  await until("the server", () => fetch(URL_ + "/health").then(r => r.ok, () => false));
+};
+const post = (path, body, key = KEY, headers = {}) => fetch(URL_ + path, { method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+const ask = (model, more = {}) => ({ model, messages: [{ role: "user", content: "hi" }], ...more });
+const admin = (method, path, body, headers = {}) => fetch(URL_ + "/backstage/api/" + path, { method, headers: { "x-requested-with": "blood-gateway", ...headers }, body });
+const rowOf = async id => until("the log row", async () => (await (await admin("GET", "requests?limit=1000")).json()).find(r => r.id === id));
+
+cli("config", "import", join(dir, "config.json"));
+const KEY = cli("keys", "create", "main");
+await start();
+
+const tests = {
+  async "keys are needed, and mistakes are explained"() {
+    let r = await post("/v1/chat/completions", ask("oai/ok"), "bgw_nope");
+    assert.equal(r.status, 401);
+    assert.equal(r.headers.get("x-should-retry"), "false");
+    assert.match((await r.json()).error.message, /cut short/);
+    r = await post("/v1/chat/completions", ask("nothing"));
+    assert.equal(r.status, 404);
+    assert.match((await r.json()).error.message, /unknown model "nothing"/);
+    assert.equal((await post("/v1/chat/completions", "{")).status, 400);
+    assert.equal((await fetch(URL_ + "/v1/chat/completions")).status, 405);
+    assert.match((await (await fetch(URL_ + "/chat/completions", { method: "POST" })).json()).error.message, /did you mean \/v1\/chat/);
+    assert.match((await (await fetch(URL_ + "/v1/v1/messages", { method: "POST" })).json()).error.message, /\/v1 twice/);
+  },
+  async "a plain chat request"() {
+    const r = await post("/v1/chat/completions", ask("oai/ok"));
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.model, "oai/ok");
+    assert.equal(j.choices[0].message.content, "Hello");
+    assert.equal(r.headers.get("x-gateway-provider"), "oai");
+    const row = await rowOf(r.headers.get("x-gateway-request-id"));
+    assert.deepEqual([row.status, row.input_tokens, row.output_tokens, row.attempts], [200, 10, 4, 1]);
+    assert.equal(seen.at(-1).headers.authorization, "Bearer sk-mock");
+  },
+  async "a stream arrives as it is produced"() {
+    const r = await post("/v1/chat/completions", ask("oai/paced", { stream: true }));
+    const times = []; let text = "";
+    for await (const part of r.body) { times.push(Date.now()); text += Buffer.from(part).toString(); }
+    assert.ok(times.at(-1) - times[0] > 250, "chunks were held back");
+    assert.match(text, /"content":"Hel"[\s\S]*"content":"lo"[\s\S]*\[DONE\]\n\n$/);
+    assert.ok(!text.includes('"usage"'), "the client did not ask for usage");
+    assert.equal((await rowOf(r.headers.get("x-gateway-request-id"))).output_tokens, 4);
+  },
+  async "any client format with any provider"() {
+    for (const [path, model, want] of [
+      ["/v1/chat/completions", "ant/claude", /"content":"Hello"/], ["/v1/chat/completions", "gem/flash", /"content":"Hel"[\s\S]*"content":"lo"/],
+      ["/v1/messages", "oai/ok", /message_start[\s\S]*"text":"Hel"[\s\S]*"text":"lo"[\s\S]*message_stop/], ["/v1/messages", "ant/claude", /"model":"ant\/claude"[\s\S]*"text":"Hello"[\s\S]*message_stop/],
+      ["/v1/messages", "gem/flash", /"text":"Hel"[\s\S]*end_turn/],
+    ]) {
+      const r = await post(path, ask(model, { stream: true, max_tokens: 50 }));
+      assert.equal(r.status, 200);
+      assert.match(await r.text(), want, path + " " + model);
+      const whole = await (await post(path, ask(model, { max_tokens: 50 }))).json();
+      assert.equal(path === "/v1/messages" ? whole.content[0].text : whole.choices[0].message.content, "Hello");
+    }
+  },
+  async "failures are retried, also inside a stream that has not begun"() {
+    let r = await post("/v1/chat/completions", ask("flaky"));
+    assert.equal(r.status, 200);
+    assert.equal((await rowOf(r.headers.get("x-gateway-request-id"))).attempts, 2);
+    r = await post("/v1/chat/completions", ask("error-first", { stream: true }));
+    assert.equal(r.status, 200);
+    assert.match(await r.text(), /\[DONE\]/);
+  },
+  async "fallbacks take over, and a rate limit pauses the provider key"() {
+    let r = await post("/v1/chat/completions", ask("backup"));
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-gateway-provider"), "ant");
+    const before = hits.limited;
+    r = await post("/v1/chat/completions", ask("backup"));
+    assert.equal(r.status, 200);
+    assert.equal(hits.limited, before, "a paused key was asked again");
+    r = await post("/v1/chat/completions", ask("oai2/ok"));
+    assert.equal(r.status, 503);
+    assert.ok(Number(r.headers.get("retry-after")) > 20);
+    assert.match((await r.json()).error.message, /paused after recent failures.*slow down/);
+    r = await post("/v1/chat/completions", ask("unplugged"));
+    assert.equal(r.status, 200);
+  },
+  async "failures in a row pause a deployment"() {
+    let r;
+    for (let i = 0; i < 3; i++) r = await post("/v1/chat/completions", ask("failing"));
+    assert.equal(r.status, 503);
+    assert.equal(hits.down, 5);
+    assert.match((await r.json()).error.message, /paused/);
+  },
+  async "errors keep their meaning"() {
+    let r = await post("/v1/chat/completions", ask("oai/wrong"));
+    assert.equal(r.status, 400);
+    assert.equal(hits.wrong, 1);
+    r = await post("/v1/chat/completions", ask("oai/redirect"));
+    assert.equal(r.status, 502);
+    r = await post("/v1/chat/completions", ask("guarded/x"));
+    assert.equal(r.status, 502);
+    assert.match((await r.json()).error.message, /private address/);
+    r = await post("/v1/chat/completions", ask("texty", { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA" } }] }] }));
+    assert.equal(r.status, 400);
+  },
+  async "a stream cut short ends with an error and is charged by estimate"() {
+    const r = await post("/v1/chat/completions", ask("oai/cut", { stream: true }));
+    const text = await r.text();
+    assert.match(text, /"content":"Hel"[\s\S]*"error"/);
+    assert.ok(!text.includes("[DONE]"));
+    const row = await rowOf(r.headers.get("x-gateway-request-id"));
+    assert.equal(row.error_type, "truncated");
+    assert.equal(row.estimated, 1);
+  },
+  async "a provider that goes silent is given up on"() {
+    const from = Date.now();
+    const text = await (await post("/v1/chat/completions", ask("brief/silent", { stream: true }))).text();
+    assert.match(text, /stopped sending/);
+    assert.ok(Date.now() - from < 5000);
+    assert.equal((await post("/v1/chat/completions", ask("oai/slow-start"))).status, 200);
+  },
+  async "a client that leaves stops the provider"() {
+    for (const model of ["oai/endless", "oai/silent"]) {
+      const before = aborted;
+      const stop = new AbortController();
+      const r = await fetch(URL_ + "/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { authorization: "Bearer " + KEY }, body: JSON.stringify(ask(model, { stream: true })) });
+      await r.body.getReader().read();
+      stop.abort();
+      await until("the provider to be let go", () => aborted > before, 4000);
+      assert.equal((await rowOf(r.headers.get("x-gateway-request-id"))).status, 499);
+    }
+  },
+  async "limits, budgets and model lists"() {
+    const slow = cli("keys", "create", "slow", "--rpm", "2");
+    const poor = cli("keys", "create", "poor", "--budget", "0.02");
+    const narrow = cli("keys", "create", "narrow", "--models", "ant/*");
+    await until("the new keys", async () => (await post("/v1/chat/completions", ask("ant/claude"), narrow)).status === 200);
+    assert.equal((await post("/v1/chat/completions", ask("oai/ok"), slow)).status, 200);
+    assert.equal((await post("/v1/chat/completions", ask("oai/ok"), slow)).status, 200);
+    let r = await post("/v1/chat/completions", ask("oai/ok"), slow);
+    assert.equal(r.status, 429);
+    assert.ok(Number(r.headers.get("retry-after")) > 0);
+    assert.equal((await post("/v1/chat/completions", ask("priced"), poor)).status, 200); // 14 tokens cost $0.014
+    assert.equal((await post("/v1/chat/completions", ask("priced"), poor)).status, 200);
+    r = await post("/v1/chat/completions", ask("priced"), poor);
+    assert.equal(r.status, 429);
+    assert.match((await r.json()).error.message, /monthly budget \$0.02 used up/);
+    assert.equal((await post("/v1/chat/completions", ask("oai/ok"), narrow)).status, 403);
+    assert.equal((await post("/oai/v1/chat/completions", ask("ok"), narrow)).status, 403);
+    assert.equal((await fetch(URL_ + "/ant/v1/models", { headers: { "x-api-key": narrow } })).status, 403);
+    assert.deepEqual((await (await fetch(URL_ + "/v1/models", { headers: { "x-api-key": KEY } })).json()).data.map(m => m.id).sort(), ["backup", "error-first", "failing", "flaky", "priced", "texty", "unplugged"]);
+  },
+  async "many requests at once cannot overspend a budget"() {
+    const key = cli("keys", "create", "burst", "--budget", "0.05");
+    await until("the new key", async () => (await post("/v1/chat/completions", ask("oai/ok"), key)).status === 200);
+    const all = await Promise.all(Array.from({ length: 30 }, () => post("/v1/chat/completions", ask("priced", { max_tokens: 4, stream: true }), key).then(async r => { await r.text(); return r.status; })));
+    const served = all.filter(s => s === 200).length;
+    assert.ok(served >= 1 && served <= 6, `${served} requests were served from a budget for about 4`);
+  },
+  async "passthrough keeps the provider's own API"() {
+    let r = await post("/openai/v1/chat/completions?x=1", ask("ok"), KEY, { "x-stainless-lang": "js", "x-secret": "no" });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).model, "real");
+    assert.equal(r.headers.get("x-provider"), "mock");
+    assert.equal(r.headers.get("set-cookie"), null);
+    const got = seen.at(-1);
+    assert.equal(got.url, "/v1/chat/completions?x=1");
+    assert.equal(got.headers["x-stainless-lang"], "js");
+    assert.equal(got.headers["x-secret"], undefined);
+    assert.equal((await rowOf(r.headers.get("x-gateway-request-id"))).input_tokens, 10);
+    r = await fetch(URL_ + "/gem/v1beta/models/flash:streamGenerateContent?alt=sse&key=" + KEY, { method: "POST", body: "{}" });
+    assert.match(await r.text(), /"text":"lo"/);
+    assert.equal(seen.at(-1).url, "/v1beta/models/flash:streamGenerateContent?alt=sse");
+    assert.equal(seen.at(-1).headers["x-goog-api-key"], "sk-mock");
+    const row = await rowOf(r.headers.get("x-gateway-request-id"));
+    assert.deepEqual([row.model, row.output_tokens], ["flash", 2]);
+    r = await post("/oai/v1/chat/completions", ask("wrong"));
+    assert.equal(r.status, 400);
+    assert.equal((await r.json()).error.message, "no such parameter: foo");
+    r = await post("/oai3/v1/chat/completions", ask("bad-key"));
+    assert.equal(r.status, 401);
+  },
+  async "embeddings and token counts"() {
+    const e = await (await post("/v1/embeddings", { model: "ant/x", input: "hi" })).json();
+    assert.match(e.error.message, /no embeddings/);
+    assert.equal((await (await post("/v1/messages/count_tokens", ask("ant/claude"))).json()).input_tokens, 77);
+    assert.ok((await (await post("/v1/messages/count_tokens", ask("gem/flash"))).json()).input_tokens > 5);
+  },
+  async "bodies: limits, chunks, and refusals that arrive"() {
+    const big = "x".repeat(27 * 1024 * 1024);
+    let r = await post("/v1/chat/completions", big);
+    assert.equal(r.status, 413);
+    r = await post("/v1/chat/completions", big.slice(0, 9e6), "wrong");
+    assert.equal(r.status, 401);
+    const raw = (text, stop = /\r\n0\r\n|\}\s*$/) => new Promise((ok, no) => { const s = net.connect(PORT, "127.0.0.1", () => s.write(text)); let got = ""; s.on("data", d => { got += d; if (stop.test(got)) s.end(), ok(got); }); s.on("error", no); s.on("close", () => ok(got)); });
+    const body = JSON.stringify(ask("gem/flash"));
+    const head = `POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${KEY}\r\n`;
+    assert.match(await raw(`${head}Transfer-Encoding: chunked\r\n\r\n${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\n`), /200 OK[\s\S]*Hello/);
+    assert.match(await raw(`${head}Expect: 100-continue\r\nContent-Length: ${body.length}\r\n\r\n`, /Continue\r\n\r\n/), /^HTTP\/1.1 100 Continue/);
+    assert.match(await raw("GET / HTTP/1.1\r\nbad header\r\n\r\n"), /^HTTP\/1.1 400/);
+  },
+  async "a hundred streams at once"() {
+    const all = await Promise.all(Array.from({ length: 100 }, () => post("/v1/chat/completions", ask("ant/claude", { stream: true })).then(r => r.text())));
+    assert.ok(all.every(t => t.includes("[DONE]")));
+  },
+  async "the admin side"() {
+    assert.equal((await fetch(URL_ + "/backstage/api/keys")).status, 403);
+    const page = await fetch(URL_ + "/backstage/");
+    assert.match(await page.text(), /<title>Blood gateway/);
+    const made = await (await admin("POST", "keys", JSON.stringify({ name: "web" }))).json();
+    assert.equal((await post("/v1/chat/completions", ask("ant/claude"), made.key)).status, 200);
+    assert.equal((await admin("POST", `keys/${made.id}/revoke`)).status, 200);
+    assert.equal((await post("/v1/chat/completions", ask("ant/claude"), made.key)).status, 401);
+    const c = await (await admin("GET", "config")).json();
+    assert.equal((await admin("PUT", "config", "{\"nope\":1}", { "if-match": c.revision })).status, 400);
+    config.routes.extra = { deployments: [{ model: "ant/claude" }] };
+    assert.equal((await admin("PUT", "config", JSON.stringify(config), { "if-match": c.revision })).status, 200);
+    assert.equal((await admin("PUT", "config", "{}", { "if-match": c.revision })).status, 409);
+    assert.equal((await post("/v1/chat/completions", ask("extra"))).status, 200);
+    const metrics = await (await fetch(URL_ + "/backstage/metrics", { headers: { "x-requested-with": "blood-gateway" } })).text();
+    assert.match(metrics, /gateway_requests_total\{mode="unified",route="extra",provider="ant",status="200"\} 1/);
+    assert.match(metrics, /gateway_requests_running 0/);
+    assert.match(metrics, /gateway_body_bytes_held 0/);
+    const o = await (await admin("GET", "overview")).json();
+    assert.ok(o.usage.length > 0 && o.providers.length === 8);
+  },
+  async "stopping lets a stream finish, and spend survives a restart"() {
+    const poor = (await (await admin("GET", "keys")).json()).find(k => k.name === "poor");
+    const r = await post("/v1/chat/completions", ask("oai/long", { stream: true }));
+    const text = r.text();
+    server.kill("SIGTERM");
+    await sleep(400);
+    // A new connection: a kept one may still be served.
+    await assert.rejects(new Promise((ok, no) => { const s = net.connect(PORT, "127.0.0.1", () => { s.destroy(); ok(); }); s.on("error", no); }));
+    assert.match(await text, /"t29"[\s\S]*\[DONE\]/);
+    assert.deepEqual(await server.ended, { code: 0, signal: null });
+    await start();
+    const again = (await (await admin("GET", "keys")).json()).find(k => k.name === "poor");
+    assert.equal(again?.spent_nano, poor?.spent_nano);
+    if (poor) assert.ok(poor.spent_nano > 0);
+    assert.equal((await rowOf(r.headers.get("x-gateway-request-id"))).status, 200);
+  },
+};
+
+let failed = 0;
+for (const [name, run] of Object.entries(tests)) {
+  if (only && !name.includes(only)) continue;
+  const from = Date.now();
+  try { await run(); console.log(`ok    ${name} (${Date.now() - from} ms)`); } catch (e) { failed++; console.log(`FAIL  ${name}\n      ${String(e.stack ?? e).split("\n").slice(0, 12).join("\n      ")}`); }
+  if (server.exitCode !== null) { console.log("the server ended early\n" + log); failed++; break; }
+}
+server.kill("SIGTERM");
+await server.ended;
+mock.closeAllConnections();
+mock.close();
+if (failed) console.log("server log:\n" + log);
+rmSync(dir, { recursive: true, force: true });
+process.exit(failed ? 1 : 0);

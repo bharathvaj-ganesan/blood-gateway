@@ -1,0 +1,87 @@
+/// The operator's page. Everything it shows from requests goes in as text, never as HTML.
+namespace blood_gateway
+
+pub const ADMIN_PAGE: str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blood gateway</title>
+<style>
+:root{color-scheme:light dark;--bg:#fbfaf9;--fg:#1d1b1a;--dim:#6d6764;--line:#dedad7;--accent:#a3202c;--bad:#a3202c;--panel:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#161413;--fg:#ece8e5;--dim:#9d9591;--line:#35302d;--accent:#f0808a;--bad:#f0808a;--panel:#1e1b1a}}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
+header,main{max-width:1100px;margin:0 auto;padding:0 20px}header{padding-top:28px}h1{font-size:22px;margin:0}
+h2{font-size:16px;margin:36px 0 10px}p{margin:4px 0 12px;color:var(--dim)}
+.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:6px;background:var(--panel)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;padding:7px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+tr:last-child td{border-bottom:0}th{color:var(--dim);font-weight:500}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.bad{color:var(--bad)}td.msg{white-space:normal;min-width:220px}
+form,.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin:10px 0}label{display:grid;gap:3px;font-size:13px;color:var(--dim)}
+input,textarea,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 10px}
+input:focus-visible,textarea:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+textarea{width:100%;min-height:260px;font:13px/1.5 ui-monospace,monospace}button{cursor:pointer}
+#notice{min-height:24px;margin:12px 0 0;overflow-wrap:anywhere}code{font-family:ui-monospace,monospace}
+</style></head><body>
+<header><h1>Blood gateway</h1><div id="notice" role="status"></div></header>
+<main>
+<form id="login" hidden><label>Admin token<input id="token" type="password" autocomplete="current-password"></label><button>Sign in</button></form>
+<div id="app" hidden>
+<h2>Providers</h2><div class="scroll"><table id="providers"></table></div>
+<h2>Deployments</h2><div class="scroll"><table id="health"></table></div>
+<h2>This month by model</h2><div class="scroll"><table id="usage"></table></div>
+<h2>Keys</h2>
+<form id="newkey"><label>Name<input id="k-name" required maxlength="200"></label><label>Models, separated by commas (empty for all)<input id="k-models" size="34"></label>
+<label>Monthly budget, $<input id="k-budget" type="number" min="0" step="any"></label><label>Requests per minute<input id="k-rpm" type="number" min="0"></label>
+<label>Expires<input id="k-expires" type="date"></label><button>Create key</button></form>
+<div class="scroll"><table id="keys"></table></div>
+<h2>Settings</h2><p>JSON. Provider keys stay in environment variables and are named here as <code>env:NAME</code>.</p>
+<textarea id="config" spellcheck="false" aria-label="Settings"></textarea><div class="row"><button id="save">Save settings</button><button id="again">Load again</button></div>
+<h2>Latest requests</h2><div class="scroll"><table id="requests"></table></div>
+</div></main>
+<script>
+const $ = id => document.getElementById(id);
+let revision = "";
+const say = (text, bad) => { $("notice").textContent = text; $("notice").className = bad ? "bad" : ""; };
+async function api(method, path, body, extra) {
+  const headers = { "X-Requested-With": "blood-gateway", ...extra };
+  const token = sessionStorage.getItem("token");
+  if (token) headers.Authorization = "Bearer " + token;
+  const r = await fetch("/backstage/api/" + path, { method, headers, body });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) { $("login").hidden = false; $("app").hidden = true; }
+  if (!r.ok) throw new Error(data.error || "the request failed (" + r.status + ")");
+  return data;
+}
+const usd = n => "$" + (n / 1e9).toFixed(n && n < 1e7 ? 6 : 2);
+function table(id, columns, rows, empty) {
+  const t = $(id); t.replaceChildren();
+  const cell = (row, tag, value, cls) => { const c = document.createElement(tag); if (value instanceof Node) c.append(value); else c.textContent = value ?? ""; if (cls) c.className = cls; row.append(c); };
+  const head = t.insertRow(); for (const c of columns) cell(head, "th", c[0], c[2]);
+  for (const r of rows) { const row = t.insertRow(); for (const c of columns) cell(row, "td", c[1](r), c[2]); }
+  if (!rows.length) { const c = t.insertRow().insertCell(); c.colSpan = columns.length; c.textContent = empty; }
+}
+async function loadConfig() { const c = await api("GET", "config"); revision = c.revision; $("config").value = c.text || "{}"; }
+async function load() {
+  const [o, keys, requests] = await Promise.all([api("GET", "overview"), api("GET", "keys"), api("GET", "requests?limit=50")]);
+  $("login").hidden = true; $("app").hidden = false;
+  table("providers", [["Name", r => r.name], ["API", r => r.kind], ["State", r => r.problem || "ready", "msg"]], o.providers, "No providers.");
+  table("health", [["Deployment or key", r => r.id], ["Requests", r => r.requests, "n"], ["Errors", r => r.errors, "n"], ["State", r => r.paused_seconds ? "paused for " + r.paused_seconds + " s (" + r.cause + ")" : "in use"]], o.health, "Nothing used since the gateway started.");
+  table("usage", [["Model", r => r.model], ["Provider", r => r.provider], ["Requests", r => r.requests, "n"], ["Errors", r => r.errors, "n"], ["Input tokens", r => r.input_tokens, "n"], ["Output tokens", r => r.output_tokens, "n"], ["Cost", r => usd(r.cost_nano), "n"]], o.usage, "No requests this month.");
+  table("keys", [["Name", r => r.name], ["Id", r => r.id], ["Models", r => r.models ? r.models.join(", ") : "all"], ["Spent", r => usd(r.spent_nano), "n"], ["Budget", r => r.budget_nano ? usd(r.budget_nano) : "none", "n"], ["Expires", r => r.expires ? r.expires.slice(0, 10) : "never"], ["", r => {
+    if (r.revoked) return "revoked";
+    const b = document.createElement("button"); let sure = false; b.textContent = "Revoke";
+    b.onclick = () => { if (!sure) { sure = true; b.textContent = "Revoke for good?"; return; } act(() => api("POST", "keys/" + r.id + "/revoke"), "Key revoked."); };
+    return b; }]], keys, "No keys yet. Clients need one.");
+  table("requests", [["Time", r => new Date(r.time).toLocaleTimeString()], ["Model", r => r.model], ["Provider", r => r.provider], ["Status", r => r.status, "n"], ["Tries", r => r.attempts, "n"], ["In", r => r.input_tokens, "n"], ["Out", r => r.output_tokens + (r.estimated ? " est." : ""), "n"], ["Cost", r => usd(r.cost_nano), "n"], ["ms", r => r.total_ms, "n"], ["Error", r => r.error_message, "msg"]], requests, "No requests yet.");
+}
+async function act(what, done) { try { const r = await what(); await load(); say(typeof done === "function" ? done(r) : done); } catch (e) { say(e.message, true); } }
+$("login").onsubmit = e => { e.preventDefault(); sessionStorage.setItem("token", $("token").value); act(loadConfig, ""); };
+$("newkey").onsubmit = e => { e.preventDefault();
+  const models = $("k-models").value.split(",").map(s => s.trim()).filter(Boolean);
+  const body = { name: $("k-name").value, budget_usd: Number($("k-budget").value || 0), expires: $("k-expires").value };
+  if (models.length) body.models = models;
+  if ($("k-rpm").value) body.rpm = Number($("k-rpm").value);
+  act(() => api("POST", "keys", JSON.stringify(body)), r => { e.target.reset(); return "Copy this key now, it is not shown again: " + r.key; }); };
+$("save").onclick = () => act(async () => { await api("PUT", "config", $("config").value, { "If-Match": revision }); await loadConfig(); }, "Settings saved and in use.");
+$("again").onclick = () => act(loadConfig, "Settings loaded.");
+act(loadConfig, "");
+</script></body></html>
+"#

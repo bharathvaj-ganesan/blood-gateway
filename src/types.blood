@@ -1,0 +1,137 @@
+/// The vocabulary shared by every part of the gateway: provider kinds, usage and errors.
+namespace blood_gateway
+
+/// Which API a provider speaks.
+@derive(Copy, Eq, Show)
+pub enum Kind { OpenAi, Anthropic, Gemini }
+
+pub fn Kind.parse(s: str) -> Option<Kind> {
+    match s {
+        "openai_compatible" => .Some(.OpenAi),
+        "anthropic" => .Some(.Anthropic),
+        "gemini" => .Some(.Gemini),
+        _ => .None,
+    }
+}
+
+pub fn Kind.text(k: Kind) -> str {
+    match k {
+        .OpenAi => "openai_compatible",
+        .Anthropic => "anthropic",
+        .Gemini => "gemini",
+    }
+}
+
+/// Token counts of one request. `input` includes cached and cache-write tokens.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cached: u64 = 0,
+    pub cache_write: u64 = 0,
+    pub reasoning: u64 = 0,
+    /// What the provider said the request cost, in billionths of a dollar. 0 when it said nothing.
+    pub cost_nano: u64 = 0,
+    pub estimated: bool = false,
+}
+
+/// The larger of each count: providers report running totals, sometimes in several events.
+pub fn Usage.merge(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input: std.num.max(a.input, b.input),
+        output: std.num.max(a.output, b.output),
+        cached: std.num.max(a.cached, b.cached),
+        cache_write: std.num.max(a.cache_write, b.cache_write),
+        reasoning: std.num.max(a.reasoning, b.reasoning),
+        cost_nano: std.num.max(a.cost_nano, b.cost_nano),
+        estimated: a.estimated || b.estimated,
+    }
+}
+
+pub fn Usage.is_zero(u: Usage) -> bool { u.input == 0 && u.output == 0 }
+
+/// Why the model stopped.
+@derive(Copy, Eq, Show)
+pub enum Finish { Stop, Length, ToolCalls, ContentFilter }
+
+/// What kind of failure an attempt ended with. It decides retries, fallbacks and pauses.
+@derive(Copy, Eq, Show)
+pub enum Class {
+    /// 400, 404, 422: the request itself is wrong, so trying again cannot help.
+    BadRequest,
+    /// The prompt is too long for this model. Another model might take it.
+    ContextLength,
+    /// The provider refused the gateway's own key.
+    UpstreamAuth,
+    RateLimited,
+    /// 5xx, or an answer that makes no sense.
+    Unavailable,
+    Timeout,
+    /// DNS, TCP or TLS failed: the provider never saw the request.
+    Connect,
+    /// The stream ended without its closing event.
+    Truncated,
+    ClientCanceled,
+}
+
+pub fn Class.text(c: Class) -> str {
+    match c {
+        .BadRequest => "bad_request",
+        .ContextLength => "context_length_exceeded",
+        .UpstreamAuth => "upstream_auth",
+        .RateLimited => "rate_limited",
+        .Unavailable => "unavailable",
+        .Timeout => "timeout",
+        .Connect => "connect",
+        .Truncated => "truncated",
+        .ClientCanceled => "client_canceled",
+    }
+}
+
+/// The classes a route may name in `fallback_on`.
+pub fn Class.parse_fallback(s: str) -> Option<Class> {
+    for c in [Class.RateLimited, Class.Unavailable, Class.Timeout, Class.Connect, Class.UpstreamAuth, Class.ContextLength] {
+        if c.text() == s { return .Some(c) }
+    }
+    .None
+}
+
+/// Whether another attempt may succeed. `UpstreamAuth` counts: the next provider key may work.
+pub fn Class.retryable(c: Class) -> bool {
+    match c {
+        .RateLimited | .Unavailable | .Timeout | .Connect | .UpstreamAuth => true,
+        .BadRequest | .ContextLength | .Truncated | .ClientCanceled => false,
+    }
+}
+
+pub fn Class.of_status(status: u16) -> Class {
+    if status == 429 { return .RateLimited }
+    if status == 401 || status == 403 { return .UpstreamAuth }
+    if status == 408 { return .Timeout }
+    if status >= 500 { return .Unavailable }
+    .BadRequest
+}
+
+/// A failed attempt at a provider.
+@derive(Eq, Show)
+pub struct Failure {
+    /// The status to give the client.
+    pub status: u16,
+    pub class: Class,
+    pub message: str,
+    pub retry_after_ms: u64 = 0,
+    /// Set when the client should not try again by itself.
+    pub last_word: bool = false,
+}
+
+/// A client request this gateway refuses, with the reason to show.
+@derive(Eq, Show)
+pub struct BadRequest { pub message: str }
+
+priv const MAX_TOKEN_COUNT: u64 = 1_000_000_000
+
+/// Limits a count that came from outside, so that sums and prices never overflow.
+pub fn sane_count(n: u64) -> u64 { std.num.min(n, MAX_TOKEN_COUNT) }
+
+/// About four bytes per token, and never zero.
+pub fn tokens_of_bytes(bytes: u64) -> u64 { std.num.max(sane_count(bytes / 4), 1) }

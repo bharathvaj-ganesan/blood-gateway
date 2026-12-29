@@ -1,0 +1,158 @@
+/// The server's running parts: the listener, the workers, and the work done in the background.
+namespace blood_gateway
+
+priv const SECOND: u64 = 1_000_000_000
+/// After a stop signal: how long streams may go on, and how much longer the process may.
+priv const STREAM_GRACE_NS: u64 = 20_000_000_000
+priv const EXIT_GRACE_NS: u64 = 10_000_000_000
+priv const ROWS_PER_WRITE: u64 = 500
+/// Rows kept while the database cannot be written. Beyond this the queue fills and rows are counted
+/// as dropped.
+priv const ROWS_KEPT: u64 = 10_000
+
+priv fn worker(gw: Gateway) needs { Io, std.sys.Fs } {
+    loop {
+        let fd = try { gw.conns.recv()? } catch { std.sync.ChannelClosed {} => return }
+        serve_connection(gw, move fd)
+    }
+}
+
+/// Writes finished requests in batches, notices changes other processes made to the database, and
+/// deletes old rows. Ends once the queue is closed and empty.
+priv fn keeper(gw: Gateway) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let batch: Vec<RequestRow> = []
+    let open = true
+    let failing = false
+    let checked: u64 = 0
+    let pruned: u64 = 0
+    while open || batch.len() > 0 {
+        if batch.len() < ROWS_KEPT {
+            match gw.rows.recv_timeout(SECOND / 4) {
+                .Ok(row) => {
+                    batch.push(row)
+                    // The first row waits a moment for company, so a busy gateway writes in batches.
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    while batch.len() < ROWS_PER_WRITE { match gw.rows.try_recv() { .Ok(more) => batch.push(more), .Err(_) => break } }
+                },
+                .Err(e) => if e is .Closed { open = false },
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+        if batch.len() > 0 {
+            let written = try { gw.db.with { mut db => write_requests(mut db, batch)? }; true } catch { _ => false }
+            if written {
+                batch.clear()
+            } else {
+                if !failing { std.sys.Stdio.eprintln("could not write the request log; trying again") }
+                std.sys.Clock.sleep(std.time.millis(500))
+            }
+            failing = !written
+            if failing && !open { std.sys.Stdio.eprintln("${batch.len()} request rows were lost"); return }
+        }
+        let now = std.sys.Clock.now()
+        if now - checked > SECOND {
+            checked = now
+            let known: str = gw.snapshot.with { mut s => s.revision.clone() }
+            let stored: str = try { gw.db.with { mut db => read_meta(mut db, "revision")? } } catch { _ => known.clone() }
+            if stored != known {
+                try { gw.reload()? } catch { _ => std.sys.Stdio.eprintln("could not use the changed settings; the old ones stay in use") }
+            }
+        }
+        if pruned == 0 || now - pruned > 3600 * SECOND {
+            pruned = now
+            let days: u64 = gw.snapshot.with { mut s => s.config.retention_days }
+            if days > 0 {
+                let before = std.time.Timestamp { ns: std.sys.Clock.wall().ns - (days * 86_400 * SECOND).to_i64() }
+                try { gw.db.with { mut db => prune_requests(mut db, std.time.format_rfc3339(before))? } } catch { _ => std.sys.Stdio.eprintln("could not delete old request rows") }
+            }
+        }
+        let stop = gw.stop_at.load(.Acquire)
+        if stop != 0 && now > stop + EXIT_GRACE_NS {
+            // A worker can still be waiting for a provider that has not answered at all.
+            std.sys.Stdio.eprintln("stopped with requests still waiting for a provider")
+            std.sys.Process.exit(0)
+        }
+    }
+}
+
+/// Keeps list prices fresh: at start and once a day.
+priv fn price_keeper(gw: Gateway) needs { Io, std.sys.Fs, std.sys.Stdio } {
+    if !gw.options.catalog { return }
+    let next: u64 = 0
+    while !gw.stopping() {
+        if std.sys.Clock.now() >= next {
+            let wait: u64 = 24 * 3600
+            match fetch_catalog() {
+                .Some(prices) => {
+                    let text = write_catalog(prices)
+                    gw.prices.with { mut p => p = move prices }
+                    try { gw.db.with { mut db => write_meta(mut db, "prices", text)? } } catch { _ => std.sys.Stdio.eprintln("could not keep the list prices for the next start") }
+                },
+                .None => { std.sys.Stdio.eprintln("could not fetch list prices from models.dev; trying again in 10 minutes"); wait = 600 },
+            }
+            next = std.sys.Clock.now() + wait * SECOND
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+/// Runs the gateway until SIGINT or SIGTERM, then lets running requests finish.
+pub fn serve(gw: Gateway) needs { Io, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    scope {
+        let log = fork { keeper(gw) }
+        defer std.tasks.Task.join_ok(move log)
+        defer std.sync.Channel.close(gw.rows)
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..gw.options.workers { tasks.push_linear(fork { worker(gw) }) }
+        tasks.push_linear(fork { price_keeper(gw) })
+        defer Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        defer std.sync.Channel.close(gw.conns)
+        // Set even when the loop below fails, or the background tasks would never end.
+        defer gw.stop_at.store(std.sys.Clock.now() + STREAM_GRACE_NS, .Release)
+        accept_loop(gw, signals)?
+        std.sys.Stdio.eprintln("stopping; running requests may finish")
+    }
+}
+
+/// Accepts connections until a stop signal. The listener closes on return, so that clients go
+/// elsewhere while the last requests finish.
+priv fn accept_loop(gw: Gateway, signals: std.sys.SignalWatcher) needs { Io, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(gw.options.addr, std.sys.ListenOptions { backlog: 512 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("listening on http://${gw.options.addr.text()}")
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        if std.sys.Signals.try_recv(signals)?.is_some() { return }
+        ready.clear()
+        let n = std.sys.Poll.wait(mut poll, mut ready, .Some(SECOND / 4))?
+        if n == 0 { continue }
+        let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch { std.sys.IoError { kind, .. } => {
+            // Another reason than an empty queue, such as no free descriptors, needs a pause.
+            if !(kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(20)) }
+            continue
+        } }
+        match gw.conns.try_send(move fd) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => {
+                gw.live.with { mut l => l.count("gateway_refused_total{reason=\"no_worker\"}", 1) }
+                turn_away(move item)
+            },
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+    }
+}
+
+/// Answers a connection that no worker can take.
+priv fn turn_away(move fd: std.os.Fd) needs { Io } {
+    let sock = try { http.Socket.from_fd(move fd)? } catch { std.sys.IoError { .. } => return }
+    let body = error_body(.OpenAi, 503, "overloaded", "the gateway is busy, try again shortly", "")
+    // Whether the client hears it makes no difference to the gateway.
+    let _ = try { sock.write_all("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body", std.sys.Clock.now() + 50_000_000)?; true } catch { _ => false }
+    http.Socket.close(move sock)
+}

@@ -1,0 +1,122 @@
+/// Small helpers over `std.json`: optional field access, and building JSON text.
+namespace blood_gateway
+
+pub fn json_str(n: std.json.DocNode, key: str) -> Option<str> {
+    match n.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// The text of `key`, or `""` when it is missing or not a string.
+pub fn json_text(n: std.json.DocNode, key: str) -> str { json_str(n, key) ?? "" }
+
+pub fn json_u64(n: std.json.DocNode, key: str) -> Option<u64> {
+    match n.get(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(x) => .Some(x),
+            .None => match v.as_f64() {
+                .Some(f) => if f >= 0.0 { .Some(f.to_u64()) } else { .None },
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+/// A token count at `key`: 0 when missing.
+pub fn json_count(n: std.json.DocNode, key: str) -> u64 { sane_count(json_u64(n, key) ?? 0) }
+
+pub fn json_bool(n: std.json.DocNode, key: str) -> bool {
+    match n.get(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// The source text of `key`, or `""` when it is missing or null.
+pub fn json_raw(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        .Some(v) => if v.is_null() { "" } else { std.text.from_utf8_lossy(v.raw_bytes()) },
+        .None => "",
+    }
+}
+
+/// Whether `text` is one complete JSON object.
+pub fn is_json_object(text: str) -> bool {
+    if !std.text.trim_view(text).starts_with("{") { return false }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return false }
+    doc.root().is_object()
+}
+
+/// `s` as a JSON string, quotes included.
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Copies the object `n`, replacing the fields named in `set` with raw JSON and leaving out those in
+/// `drop`. A replaced key appears once even if the source repeats it, so what the gateway checked is
+/// what the provider reads.
+pub fn rewrite_object(n: std.json.DocNode, set: [(str, str)], drop: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n.raw_bytes().len() + 128)
+    out.push_byte('{')
+    let first = true
+    for i in 0..set.len() {
+        json_comma(mut out, mut first)
+        std.json.push_str(mut out, set[i].0)
+        out.push_byte(':')
+        out.push_str(set[i].1)
+    }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let skip = false
+        for i in 0..set.len() { if f.key_eq(set[i].0) { skip = true } }
+        for d in drop { if f.key_eq(d) { skip = true } }
+        if skip { continue }
+        json_comma(mut out, mut first)
+        std.json.push_str_bytes(mut out, f.key())
+        out.push_byte(':')
+        out.push_bytes(f.value.raw_bytes())
+    }
+    out.push_byte('}')
+    out.into_vec()
+}
+
+pub fn json_comma(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first { out.push_byte(',') }
+    first = false
+}
+
+/// `{"error":{...}}` in the shape clients of `format` expect.
+pub fn error_body(format: Kind, status: u16, kind: str, message: str, request_id: str) -> str {
+    match format {
+        .OpenAi => "{\"error\":{\"message\":${quoted(message)},\"type\":${quoted(kind)},\"param\":null,\"code\":${quoted(kind)}}}",
+        .Anthropic => {
+            let t = match status {
+                400 | 413 | 422 => "invalid_request_error",
+                401 => "authentication_error",
+                403 => "permission_error",
+                404 => "not_found_error",
+                429 => "rate_limit_error",
+                503 | 529 => "overloaded_error",
+                _ => "api_error",
+            }
+            "{\"type\":\"error\",\"error\":{\"type\":\"$t\",\"message\":${quoted(message)}},\"request_id\":${quoted(request_id)}}"
+        },
+        .Gemini => {
+            let t = match status {
+                400 | 413 => "INVALID_ARGUMENT",
+                401 => "UNAUTHENTICATED",
+                403 => "PERMISSION_DENIED",
+                404 => "NOT_FOUND",
+                429 => "RESOURCE_EXHAUSTED",
+                503 => "UNAVAILABLE",
+                504 => "DEADLINE_EXCEEDED",
+                _ => "INTERNAL",
+            }
+            "{\"error\":{\"code\":$status,\"message\":${quoted(message)},\"status\":\"$t\"}}"
+        },
+    }
+}

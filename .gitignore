@@ -1,0 +1,8 @@
+.DS_Store
+.blood/
+/blood_gateway
+/dist/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal

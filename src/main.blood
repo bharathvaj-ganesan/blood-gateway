@@ -1,0 +1,188 @@
+/// The command line.
+namespace blood_gateway
+
+pub const VERSION: str = "0.1.0"
+
+priv const HELP: str = r#"blood-gateway: one API in front of OpenAI, Anthropic, Gemini and compatible providers
+
+  blood-gateway serve                      run the gateway
+  blood-gateway keys create NAME [options] make a key for a client; it is shown once
+      --models a,b       models it may use (names, provider/*); default: all
+      --budget DOLLARS   monthly budget
+      --rpm N  --tpm N   requests and tokens per minute
+      --concurrency N    requests at the same time
+      --expires DATE     such as 2027-01-31
+  blood-gateway keys list
+  blood-gateway keys revoke ID
+  blood-gateway config export              print the configuration
+  blood-gateway config import FILE         check FILE and use it
+  blood-gateway config check FILE          only check FILE
+
+Environment:
+  GATEWAY_ADDR         address to listen on (default 127.0.0.1:8080)
+  GATEWAY_DB           database file (default blood-gateway.db)
+  GATEWAY_ADMIN_TOKEN  protects /backstage/; needed unless listening on this machine only
+  GATEWAY_WORKERS      requests served at the same time, 4 to 240 (default 128)
+  GATEWAY_PRICES       "off" stops fetching list prices from models.dev
+  OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY
+"#
+
+/// A command that could not be carried out, with the reason to print.
+priv struct Complaint { message: str }
+
+priv fn complain(message: str) -> Complaint { Complaint { message: message.clone() } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
+        let args: Vec<str> = []
+        let i: u64 = 0
+        while std.sys.Env.arg(i) is .Some(a) { args.push(a); i += 1 }
+        try { command(args)?; 0 } catch {
+            Complaint { message } => { std.sys.Stdio.eprintln("error: $message"); 1 },
+            ConfigError { message } => { std.sys.Stdio.eprintln("error: $message"); 1 },
+            BadRequest { message } => { std.sys.Stdio.eprintln("error: $message"); 1 },
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error: could not listen: $kind"); 1 },
+            e => { std.sys.Stdio.eprintln("error: the database could not be used: $e"); 1 },
+        }
+    }
+}
+
+priv fn arg(args: Vec<str>, i: u64) -> str { if i < args.len() { args[i].clone() } else { "" } }
+
+priv fn command(args: Vec<str>)
+    needs { Io, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    fails { Complaint, ConfigError, BadRequest, std.sys.IoError, bsqlite.Error } {
+    let env = std.sys.Env.vars()
+    let given = env_value(env, "GATEWAY_DB")
+    let path = if given.is_empty() { "blood-gateway.db" } else { given }
+    match "${arg(args, 0)} ${arg(args, 1)}".trim() {
+        "serve" => run_server(env, path)?,
+        "keys create" => {
+            let q = read_flags(args)?
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            let (key, full) = make_key(q)?
+            insert_key(mut db, key)?
+            std.sys.Stdio.eprintln("made key ${quoted(key.name)}; it is not shown again:")
+            std.sys.Stdio.write_out("$full\n")?
+        },
+        "keys list" => {
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            for k in read_keys(mut db)? {
+                let state = if k.revoked { "revoked" } else { "active" }
+                let budget = if k.budget_nano > 0 { usd_text(k.budget_nano) } else { "no budget" }
+                let models = match k.models { .Some(list) => std.text.join(list, ","), .None => "all models" }
+                std.sys.Stdio.write_out("${k.id}  $state  ${k.name}  $budget  $models\n")?
+            }
+        },
+        "keys revoke" => {
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            if !revoke_key(mut db, arg(args, 2))? { fail complain("no key with the id ${quoted(arg(args, 2))}; see: blood-gateway keys list") }
+            std.sys.Stdio.eprintln("revoked; a running gateway notices within about a second")
+        },
+        "config export" => {
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            let text = read_meta(mut db, "config")?
+            std.sys.Stdio.write_out(if text.is_empty() { "{}\n" } else { "$text\n" })?
+        },
+        "config check" => {
+            let _ = Config.parse(read_file(arg(args, 2))?, env)?
+            std.sys.Stdio.eprintln("the configuration is fine")
+        },
+        "config import" => {
+            let text = read_file(arg(args, 2))?
+            let _ = Config.parse(text, env)?
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = write_config(mut db, text, .None)?
+            std.sys.Stdio.eprintln("imported; a running gateway uses it within about a second")
+        },
+        "version" | "--version" => std.sys.Stdio.write_out("blood-gateway $VERSION\n")?,
+        "help" | "--help" | "-h" => std.sys.Stdio.write_out(HELP)?,
+        "" => std.sys.Stdio.write_out(HELP)?,
+        other => fail complain("unknown command ${quoted(other)}; see: blood-gateway help"),
+    }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Complaint } {
+    if path.is_empty() { fail complain("name a file") }
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, 4_194_304)? } catch { std.sys.IoError { kind, .. } => fail complain("could not read $path: $kind") }
+    try { std.bytes.to_str(bytes.view_of())? } catch { std.Malformed { .. } => fail complain("$path is not UTF-8 text") }
+}
+
+priv fn whole(flag: str, value: str) -> u64 fails { Complaint } {
+    let n = std.num.parse_u64(value) ?? fail complain("$flag needs a whole number")
+    if n > 1_000_000_000 { fail complain("$flag is too large") }
+    n
+}
+
+priv fn read_flags(args: Vec<str>) -> KeyRequest fails { Complaint } {
+    let q = KeyRequest { name: arg(args, 2) }
+    if q.name.starts_with("--") { fail complain("name the key first: blood-gateway keys create NAME") }
+    let i: u64 = 3
+    while i < args.len() {
+        let flag = args[i].clone()
+        let value = arg(args, i + 1)
+        if value.is_empty() { fail complain("$flag needs a value") }
+        match flag {
+            "--models" => {
+                let list: Vec<str> = []
+                for m in value.split(",") { if !m.trim().is_empty() { list.push(m.trim().clone()) } }
+                q.models = .Some(list)
+            },
+            "--budget" => {
+                q.budget_usd = std.num.parse_f64(value) ?? fail complain("--budget needs an amount in dollars")
+            },
+            "--rpm" => q.limits.rpm = whole(flag, value)?,
+            "--tpm" => q.limits.tpm = whole(flag, value)?,
+            "--concurrency" => q.limits.concurrency = whole(flag, value)?,
+            "--expires" => q.expires = value,
+            _ => fail complain("unknown option $flag; see: blood-gateway help"),
+        }
+        i += 2
+    }
+    q
+}
+
+priv fn run_server(env: Vec<(str, str)>, path: str)
+    needs { Io, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    fails { Complaint, ConfigError, std.sys.IoError, bsqlite.Error } {
+    let given = env_value(env, "GATEWAY_ADDR")
+    let addr = try { std.sys.SocketAddr.parse(if given.is_empty() { "127.0.0.1:8080" } else { given })? } catch {
+        std.Malformed { .. } => fail complain("GATEWAY_ADDR must be an address and port such as 0.0.0.0:8080"),
+    }
+    let asked = env_value(env, "GATEWAY_WORKERS")
+    let workers = if asked.is_empty() { 128 } else { whole("GATEWAY_WORKERS", asked)? }
+    if workers < 4 || workers > 240 { fail complain("GATEWAY_WORKERS must be from 4 to 240") }
+
+    let db = open_store(path)?
+    let (snapshot, live, prices) = try { load_state(mut db, env)? } catch { e => {
+        bsqlite.Database.close(move db)
+        fail e
+    } }
+    let ready: Vec<str> = []
+    for i in 0..snapshot.config.providers.len() { if snapshot.config.providers[i].problem.is_empty() { ready.push(snapshot.config.providers[i].name.clone()) } }
+    std.sys.Stdio.eprintln(if ready.len() > 0 { "providers: ${std.text.join(ready, ", ")}" } else { "no provider has a key yet; set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY" })
+    if snapshot.keys.len() == 0 { std.sys.Stdio.eprintln("no client keys yet; make one with: blood-gateway keys create NAME") }
+    let options = Options {
+        addr, db_path: path.clone(), admin_token: env_value(env, "GATEWAY_ADMIN_TOKEN"), env: env.clone(), workers,
+        catalog: env_value(env, "GATEWAY_PRICES") != "off",
+    }
+    let gw = Gateway.new(move options, move snapshot, move live, move prices, move db)
+    defer Gateway.close(move gw)
+    serve(gw)?
+}
+
+/// What the database holds that the gateway keeps in memory.
+priv fn load_state(mut db: bsqlite.Database, env: Vec<(str, str)>) -> (Snapshot, Live, Map<str, Price>)
+    needs { std.sys.Fs, std.sys.Clock } fails { ConfigError, bsqlite.Error } {
+    let snapshot = Snapshot { config: Config.parse(read_meta(mut db, "config")?, env)?, keys: read_keys(mut db)?, revision: read_meta(mut db, "revision")? }
+    let live = Live { month: month_of(std.sys.Clock.wall()) }
+    for s in read_spend(mut db, live.month)? { let _ = live.meters.put(s.0.clone(), Meter { spent: s.1 }) }
+    let stored = read_meta(mut db, "prices")?
+    let prices = read_catalog(if stored.is_empty() { "{}" } else { stored }) ?? Map.new()
+    (move snapshot, move live, move prices)
+}

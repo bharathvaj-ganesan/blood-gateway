@@ -1,0 +1,54 @@
+namespace blood_gateway
+
+priv fn problem(text: str) -> str {
+    try { let _ = Config.parse(text, [])?; "" } catch { ConfigError { message } => message }
+}
+
+priv const FULL: str = "{\"providers\":[{\"name\":\"local\",\"kind\":\"openai_compatible\",\"base_url\":\"http://127.0.0.1:1/v1/\",\"allow_private\":true,\"timeouts\":{\"headers\":\"1.5s\"}},{\"name\":\"openai\",\"keys\":[\"env:A\",{\"ref\":\"env:B\",\"weight\":3}]}],\"models\":[{\"name\":\"small\",\"provider\":\"local\",\"upstream_model\":\"org/small-1\",\"price\":{\"input_per_mtok\":1,\"output_per_mtok\":2},\"caps\":{\"vision\":false}}],\"routes\":{\"fast\":{\"deployments\":[{\"model\":\"small\",\"weight\":2},{\"model\":\"openai/gpt\"}],\"fallback\":[\"anthropic/c\"],\"fallback_on\":[\"timeout\"],\"retry\":{\"max_attempts\":5}}},\"passthrough\":{\"alias\":\"local\"},\"defaults\":{\"key_limits\":{\"rpm\":60,\"max_body_bytes\":\"1MB\"}}}"
+
+test "a configuration resolves names to deployments" {
+    let c = Config.parse(FULL, [("A", "ka"), ("B", "kb"), ("ANTHROPIC_API_KEY", "kc")])?
+    assert c.key_limits.rpm == 60 && c.key_limits.max_body_bytes == 1_048_576
+    let chain = c.chain("fast")
+    assert chain.len() == 2
+    assert chain[0].max_attempts == 5 && chain[0].fallback_on == [Class.Timeout]
+    assert chain[0].targets.len() == 3
+    assert chain[0].targets[0].id == "local#1/org/small-1"
+    assert chain[0].targets[0].target.base_url == "http://127.0.0.1:1/v1"
+    assert chain[0].targets[0].timeouts.headers_ms == 1500
+    assert !chain[0].targets[0].vision
+    assert chain[0].targets[0].weight == 2
+    assert chain[0].targets[2].weight == 3 && chain[0].targets[2].secret == "kb"
+    assert chain[1].targets[0].provider == "anthropic"
+    // The long name reaches the same model, with its price.
+    assert c.chain("local/org/small-1")[0].targets[0].price.is_some()
+    assert c.same_model("small") == ["small", "local/org/small-1"]
+    assert c.same_model("local/org/small-1") == ["local/org/small-1", "small"]
+    assert c.chain("nothing").len() == 0
+    assert c.passthrough_provider("alias") == c.provider_index("local")
+}
+
+test "a provider without its key says so and does not stop the others" {
+    let c = Config.parse("", [])?
+    let chain = c.chain("openai/gpt")
+    assert chain[0].targets.len() == 0
+    assert chain[0].problem == "openai: the environment variable OPENAI_API_KEY is not set"
+}
+
+test "configuration mistakes are named" {
+    assert problem("{").starts_with("the configuration is not valid JSON")
+    assert problem("{\"modles\":[]}") == "configuration: unknown field \"modles\""
+    assert problem("{\"providers\":[{\"name\":\"openai\",\"keys\":[\"sk-secret\"]}]}") == "providers[0].keys: name an environment variable, such as \"env:MY_KEY\""
+    assert problem("{\"providers\":[{\"name\":\"x\",\"kind\":\"openai_compatible\",\"base_url\":\"http://x\"}]}") == "providers[0].base_url: plain http:// needs \"allow_private\": true"
+    assert problem("{\"providers\":[{\"name\":\"v1\"}]}").contains("own paths")
+    assert problem("{\"models\":[{\"name\":\"a\",\"provider\":\"zzz\"}]}") == "models[0]: no provider named \"zzz\""
+    assert problem("{\"routes\":{\"r\":{\"deployments\":[{\"model\":\"zzz\"}]}}}") == "routes.r: no model named \"zzz\""
+    assert problem("{\"routes\":{\"r\":{\"deployments\":[{\"model\":\"openai/x\"}],\"fallback\":[\"r\"]}}}") == "routes.r: a route cannot fall back to itself"
+    assert problem("{\"defaults\":{\"timeouts\":{\"idle\":\"soon\"}}}").contains("must be a duration")
+}
+
+test "cost counts cached tokens at their own price" {
+    let p = Price { input: 3.0, output: 15.0, cached: 0.3, cache_write: 3.75 }
+    assert p.cost_nano(Usage { input: 1000, output: 100, cached: 500, cache_write: 100 }) == 1_200_000 + 150_000 + 375_000 + 1_500_000
+    assert Price {}.cost_nano(Usage { input: 9 }) == 0
+}

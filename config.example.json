@@ -1,0 +1,24 @@
+{
+  "providers": [
+    { "name": "openai", "keys": ["env:OPENAI_API_KEY", { "ref": "env:OPENAI_API_KEY_2", "weight": 2 }] },
+    { "name": "groq", "kind": "openai_compatible", "base_url": "https://api.groq.com/openai/v1", "keys": ["env:GROQ_API_KEY"] },
+    { "name": "local", "kind": "openai_compatible", "base_url": "http://127.0.0.1:11434/v1", "allow_private": true }
+  ],
+  "models": [
+    { "name": "small", "provider": "openai", "upstream_model": "gpt-4o-mini", "price": { "input_per_mtok": 0.15, "output_per_mtok": 0.6 } },
+    { "name": "home", "provider": "local", "upstream_model": "llama3.2", "caps": { "vision": false }, "timeouts": { "headers": "2m" } }
+  ],
+  "routes": {
+    "fast": {
+      "deployments": [{ "model": "small", "weight": 3 }, { "model": "groq/llama-3.3-70b-versatile" }],
+      "fallback": ["anthropic/claude-haiku-4-5", "home"],
+      "fallback_on": ["rate_limited", "unavailable", "timeout", "connect"],
+      "retry": { "max_attempts": 3, "backoff_base": "200ms", "backoff_max": "2s" }
+    }
+  },
+  "defaults": {
+    "key_limits": { "rpm": 120, "concurrency": 20 },
+    "timeouts": { "connect": "10s", "headers": "60s", "idle": "90s", "total": "10m" },
+    "request_retention_days": 30
+  }
+}

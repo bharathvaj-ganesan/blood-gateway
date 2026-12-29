@@ -1,0 +1,365 @@
+/// Reading client chat requests, and the provider-neutral form used to translate between APIs.
+namespace blood_gateway
+
+/// What the gateway needs to know about a chat request before it picks a provider. The body itself
+/// stays as the client sent it: when the provider speaks the same API it is forwarded almost as is.
+pub struct ChatRequest {
+    /// `OpenAi` for `/v1/chat/completions`, `Anthropic` for `/v1/messages`.
+    pub format: Kind,
+    pub model: str,
+    pub stream: bool,
+    pub include_usage: bool,
+    pub include_reasoning: bool,
+    pub max_tokens: Option<u64>,
+    pub has_tools: bool,
+    pub has_images: bool,
+    /// Bytes of inline image data. They are not text, so the token estimate leaves them out.
+    pub image_bytes: u64,
+    pub raw: Vec<u8>,
+    /// The client's `anthropic-beta` header.
+    pub beta: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role { System, User, Assistant, Tool }
+
+@derive(Eq, Show)
+pub enum Part {
+    Text { text: str },
+    /// An https URL or a `data:` URL.
+    Image { url: str },
+}
+
+@derive(Eq, Show)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    /// The arguments as JSON text.
+    pub args: str,
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    pub role: Role,
+    pub parts: Vec<Part> = [],
+    pub calls: Vec<ToolCall> = [],
+    /// For a tool result: the call it answers.
+    pub call_id: str = "",
+    pub name: str = "",
+}
+
+pub fn Message.text(m: Message) -> str {
+    let s = ""
+    for p in m.parts {
+        if p is .Text { text } { s.push(text) }
+    }
+    s
+}
+
+@derive(Eq, Show)
+pub struct Tool {
+    pub name: str,
+    pub description: str,
+    /// A JSON Schema, or `""`.
+    pub schema: str,
+}
+
+@derive(Eq, Show)
+pub enum ToolChoice { Unset, Auto, Never, Required, Named { name: str } }
+
+/// A chat request in provider-neutral form, built only when an answer has to be translated.
+@derive(Eq, Show)
+pub struct Canon {
+    pub messages: Vec<Message> = [],
+    pub tools: Vec<Tool> = [],
+    pub choice: ToolChoice = .Unset,
+    /// Numbers are kept as the client wrote them.
+    pub temperature: str = "",
+    pub top_p: str = "",
+    pub stop: Vec<str> = [],
+    /// `response_format` as raw JSON.
+    pub response_format: str = "",
+    pub effort: str = "",
+    pub n: u64 = 1,
+    /// Every field the client used, to report those a provider has no equivalent for.
+    pub fields: Vec<str> = [],
+}
+
+priv fn bad(message: str) -> BadRequest { BadRequest { message: message.clone() } }
+
+priv fn parse_body(raw: [u8]) -> std.json.Doc fails { BadRequest } {
+    let doc = try { std.json.Doc.parse_bytes(raw)? } catch {
+        std.json.Bad { .. } => fail bad("body is not valid JSON"),
+    }
+    if !doc.root().is_object() { fail bad("the body must be a JSON object") }
+    doc
+}
+
+/// The length of the data in a `data:` URL, or 0 for any other URL.
+priv fn data_url_len(url: str) -> u64 { if url.starts_with("data:") { url.len() } else { 0 } }
+
+/// Reads the head of a chat request in either client format.
+pub fn read_chat(format: Kind, move raw: Vec<u8>, beta: str) -> ChatRequest fails { BadRequest } {
+    let doc = parse_body(raw)?
+    let root = doc.root()
+    let model = json_text(root, "model")
+    if model.is_empty() { fail bad("model is required") }
+    let .Some(messages) = root.get("messages") else { fail bad("messages must not be empty") }
+    if !messages.is_array() { fail bad("messages must be an array") }
+    if messages.len() == 0 { fail bad("messages must not be empty") }
+
+    let image_bytes: u64 = 0
+    let has_images = false
+    let it = messages.elems()
+    while it.next(messages) is .Some(m) {
+        let .Some(content) = m.get("content") else { continue }
+        let parts = content.elems()
+        while parts.next(content) is .Some(p) {
+            match json_text(p, "type") {
+                "image_url" => {
+                    has_images = true
+                    if p.get("image_url") is .Some(u) { image_bytes += data_url_len(json_text(u, "url")) }
+                },
+                "image" => {
+                    has_images = true
+                    if p.get("source") is .Some(s) { image_bytes += json_text(s, "data").len() }
+                },
+                _ => (),
+            }
+        }
+    }
+    let has_tools = match root.get("tools") { .Some(t) => t.len() > 0, .None => false }
+    let include_usage = match root.get("stream_options") { .Some(o) => json_bool(o, "include_usage"), .None => false }
+    let max_tokens: Option<u64> = match json_u64(root, "max_completion_tokens") {
+        .Some(n) => .Some(sane_count(n)),
+        .None => match json_u64(root, "max_tokens") { .Some(n) => .Some(sane_count(n)), .None => .None },
+    }
+    ChatRequest {
+        format, model, max_tokens, has_tools, has_images, image_bytes, include_usage,
+        stream: json_bool(root, "stream"),
+        include_reasoning: json_bool(root, "include_reasoning"),
+        raw: move raw,
+        beta: beta.clone(),
+    }
+}
+
+/// `r` with no body, for the parts that only need to know how to answer.
+pub fn ChatRequest.without_body(r: ChatRequest) -> ChatRequest {
+    ChatRequest {
+        format: r.format, model: r.model.clone(), stream: r.stream, include_usage: r.include_usage,
+        include_reasoning: r.include_reasoning, max_tokens: r.max_tokens, has_tools: r.has_tools,
+        has_images: r.has_images, image_bytes: r.image_bytes, raw: [], beta: r.beta.clone(),
+    }
+}
+
+/// The provider-neutral form of `r`.
+pub fn ChatRequest.canon(r: ChatRequest) -> Canon fails { BadRequest } {
+    let doc = parse_body(r.raw)?
+    match r.format {
+        .Anthropic => canon_messages(doc.root())?,
+        .OpenAi | .Gemini => canon_openai(doc.root())?,
+    }
+}
+
+priv fn field_names(root: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    let it = root.fields()
+    while it.next(root) is .Some(f) { push_unique(mut out, f.key_str()) }
+    out
+}
+
+pub fn push_unique(mut v: Vec<str>, s: str) {
+    if !v.contains(s) { v.push(s.clone()) }
+}
+
+// OpenAI: POST /v1/chat/completions
+
+priv fn canon_openai(root: std.json.DocNode) -> Canon fails { BadRequest } {
+    let c = Canon {
+        temperature: json_raw(root, "temperature"),
+        top_p: json_raw(root, "top_p"),
+        response_format: json_raw(root, "response_format"),
+        effort: json_text(root, "reasoning_effort"),
+        n: json_u64(root, "n") ?? 1,
+        fields: field_names(root),
+    }
+    if root.get("stop") is .Some(stop) {
+        if stop.as_str() is .Some(s) { c.stop.push(s) }
+        let it = stop.elems()
+        while it.next(stop) is .Some(e) {
+            let .Some(s) = e.as_str() else { fail bad("stop must be a string or an array of strings") }
+            c.stop.push(s)
+        }
+    }
+    if root.get("tools") is .Some(tools) {
+        let it = tools.elems()
+        while it.next(tools) is .Some(t) {
+            let kind = json_text(t, "type")
+            if !kind.is_empty() && kind != "function" { fail bad("tool type ${quoted(kind)} is not supported") }
+            let .Some(f) = t.get("function") else { fail bad("every tool needs a function") }
+            let name = json_text(f, "name")
+            if name.is_empty() { fail bad("every tool needs a function name") }
+            c.tools.push(Tool { name, description: json_text(f, "description"), schema: json_raw(f, "parameters") })
+        }
+    }
+    if root.get("tool_choice") is .Some(choice) {
+        c.choice = match choice.as_str() {
+            .Some(s) => match s { "none" => .Never, "required" => .Required, _ => .Auto },
+            .None => match choice.get("function") {
+                .Some(f) => ToolChoice.Named { name: json_text(f, "name") },
+                .None => .Unset,
+            },
+        }
+    }
+    let .Some(messages) = root.get("messages") else { fail bad("messages must not be empty") }
+    let it = messages.elems()
+    let i: u64 = 0
+    while it.next(messages) is .Some(m) {
+        let role = json_text(m, "role")
+        let msg = Message {
+            role: match role {
+                "system" | "developer" => .System,
+                "user" => .User,
+                "assistant" => .Assistant,
+                "tool" => .Tool,
+                _ => fail bad("messages[$i]: unknown role ${quoted(role)}"),
+            },
+            call_id: json_text(m, "tool_call_id"),
+            name: json_text(m, "name"),
+        }
+        if m.get("content") is .Some(content) { openai_parts(content, i, mut msg)? }
+        if m.get("tool_calls") is .Some(calls) {
+            let ci = calls.elems()
+            while ci.next(calls) is .Some(tc) {
+                let .Some(f) = tc.get("function") else { continue }
+                msg.calls.push(ToolCall { id: json_text(tc, "id"), name: json_text(f, "name"), args: json_text(f, "arguments") })
+            }
+        }
+        c.messages.push(move msg)
+        i += 1
+    }
+    c
+}
+
+priv fn openai_parts(content: std.json.DocNode, i: u64, mut msg: Message) fails { BadRequest } {
+    if content.as_str() is .Some(s) { msg.parts.push(.Text { text: s }); return }
+    if content.is_null() { return }
+    if !content.is_array() { fail bad("messages[$i]: content must be a string or an array of parts") }
+    let it = content.elems()
+    while it.next(content) is .Some(p) {
+        match json_text(p, "type") {
+            "text" => msg.parts.push(.Text { text: json_text(p, "text") }),
+            "image_url" => {
+                let url = match p.get("image_url") { .Some(u) => json_text(u, "url"), .None => "" }
+                if url.is_empty() { fail bad("messages[$i]: image_url part without a url") }
+                msg.parts.push(.Image { url })
+            },
+            other => fail bad("messages[$i]: content part type ${quoted(other)} is not supported"),
+        }
+    }
+}
+
+// Anthropic: POST /v1/messages
+
+priv fn canon_messages(root: std.json.DocNode) -> Canon fails { BadRequest } {
+    let c = Canon { temperature: json_raw(root, "temperature"), top_p: json_raw(root, "top_p") }
+    for f in field_names(root) {
+        push_unique(mut c.fields, match f { "system" => "messages", "stop_sequences" => "stop", _ => f.clone() })
+    }
+    if root.get("stop_sequences") is .Some(stop) {
+        let it = stop.elems()
+        while it.next(stop) is .Some(e) { if e.as_str() is .Some(s) { c.stop.push(s) } }
+    }
+    if root.get("system") is .Some(system) {
+        let text = blocks_text(system)
+        if !text.is_empty() { c.messages.push(Message { role: .System, parts: [Part.Text { text }] }) }
+    }
+    if root.get("tools") is .Some(tools) {
+        let it = tools.elems()
+        while it.next(tools) is .Some(t) {
+            let kind = json_text(t, "type")
+            if !kind.is_empty() && kind != "custom" {
+                // Web search, code execution and the like run only at Anthropic.
+                push_unique(mut c.fields, "server_tools")
+                continue
+            }
+            let name = json_text(t, "name")
+            if name.is_empty() { fail bad("every tool needs a name") }
+            c.tools.push(Tool { name, description: json_text(t, "description"), schema: json_raw(t, "input_schema") })
+        }
+    }
+    if root.get("tool_choice") is .Some(choice) {
+        c.choice = match json_text(choice, "type") {
+            "any" => .Required,
+            "none" => .Never,
+            "tool" => ToolChoice.Named { name: json_text(choice, "name") },
+            _ => .Auto,
+        }
+    }
+    let .Some(messages) = root.get("messages") else { fail bad("messages must not be empty") }
+    let it = messages.elems()
+    let i: u64 = 0
+    while it.next(messages) is .Some(m) {
+        let role = match json_text(m, "role") {
+            "user" => Role.User,
+            "assistant" => Role.Assistant,
+            "system" => Role.System,
+            _ => fail bad("messages[$i]: role must be user, assistant or system"),
+        }
+        let msg = Message { role }
+        if m.get("content") is .Some(content) {
+            if content.as_str() is .Some(s) {
+                msg.parts.push(.Text { text: s })
+            } else if !content.is_array() {
+                fail bad("messages[$i]: content must be a string or a list of blocks")
+            }
+            let blocks = content.elems()
+            while blocks.next(content) is .Some(b) { anthropic_block(b, i, mut msg, mut c)? }
+        }
+        if msg.parts.len() > 0 || msg.calls.len() > 0 { c.messages.push(move msg) }
+        i += 1
+    }
+    c
+}
+
+priv fn anthropic_block(b: std.json.DocNode, i: u64, mut msg: Message, mut c: Canon) fails { BadRequest } {
+    match json_text(b, "type") {
+        "text" => msg.parts.push(.Text { text: json_text(b, "text") }),
+        "image" => {
+            let .Some(source) = b.get("source") else { fail bad("messages[$i]: image block without a source") }
+            let url = json_text(source, "url")
+            let data = json_text(source, "data")
+            if !url.is_empty() {
+                msg.parts.push(.Image { url })
+            } else if !data.is_empty() {
+                msg.parts.push(.Image { url: "data:${json_text(source, "media_type")};base64,$data" })
+            } else {
+                fail bad("messages[$i]: image block without a source")
+            }
+        },
+        "tool_use" => {
+            let args = json_raw(b, "input")
+            msg.calls.push(ToolCall { id: json_text(b, "id"), name: json_text(b, "name"), args: if args.is_empty() { "{}" } else { args } })
+        },
+        "tool_result" => {
+            let text = match b.get("content") { .Some(content) => blocks_text(content), .None => "" }
+            c.messages.push(Message { role: .Tool, call_id: json_text(b, "tool_use_id"), parts: [Part.Text { text }] })
+        },
+        // Another provider cannot use a model's private reasoning.
+        "thinking" | "redacted_thinking" => (),
+        other => push_unique(mut c.fields, "content.$other"),
+    }
+}
+
+/// The text of an Anthropic `system` or `tool_result` value: a string, or a list of blocks.
+priv fn blocks_text(n: std.json.DocNode) -> str {
+    if n.as_str() is .Some(s) { return s }
+    let out = ""
+    let it = n.elems()
+    while it.next(n) is .Some(b) {
+        if json_text(b, "type") != "text" { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(json_text(b, "text"))
+    }
+    out
+}

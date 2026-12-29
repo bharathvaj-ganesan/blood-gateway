@@ -1,0 +1,4 @@
+{
+  "allow": ["silent_catch"],
+  "affine": ["blood_gateway.Next"]
+}

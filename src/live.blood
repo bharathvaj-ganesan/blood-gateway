@@ -1,0 +1,264 @@
+/// What the gateway keeps in memory while it runs: limits, spend, provider health and counters.
+///
+/// Nothing here reads a clock or a random number, so every rule can be tested exactly. Times are
+/// monotonic nanoseconds unless a name says otherwise.
+namespace blood_gateway
+
+priv const MINUTE_NS: u64 = 60_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// A rate limit that holds a single number: when the minute's allowance would be full again. A
+/// client may spend a whole minute at once and then refills smoothly.
+@derive(Copy, Eq, Show)
+pub struct Gcra { full_at: u64 = 0 }
+
+/// How long until `cost` fits, or 0 when it fits now.
+pub fn Gcra.wait(g: Gcra, now: u64, cost: u64, limit: u64) -> u64 {
+    if limit == 0 { return 0 }
+    // More than the whole allowance can never fit, so it counts as exactly that much.
+    let step = std.num.min(cost, limit) * (MINUTE_NS / limit)
+    (std.num.max(g.full_at, now) + step - now).saturating_sub(MINUTE_NS)
+}
+
+pub fn Gcra.take(mut g: Gcra, now: u64, cost: u64, limit: u64) {
+    if limit > 0 { g.full_at = std.num.max(g.full_at, now) + std.num.min(cost, limit) * (MINUTE_NS / limit) }
+}
+
+/// Replaces an estimate with what was really used. The debt is at most ten minutes.
+pub fn Gcra.settle(mut g: Gcra, taken: u64, used: u64, limit: u64) {
+    if limit == 0 { return }
+    let each = MINUTE_NS / limit
+    let held = std.num.min(taken, limit)
+    if used > held { g.full_at += std.num.min(used - held, limit * 10) * each } else { g.full_at = g.full_at.saturating_sub((held - used) * each) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Meter {
+    requests: Gcra = Gcra {},
+    tokens: Gcra = Gcra {},
+    pub running: u64 = 0,
+    /// Spent this month, in billionths of a dollar.
+    pub spent: u64 = 0,
+    /// Set aside for requests that are still running.
+    pub reserved: u64 = 0,
+}
+
+/// What a running request holds. [[Live.settle]] gives it back.
+@derive(Copy, Eq, Show)
+pub struct Ticket {
+    pub tokens: u64 = 0,
+    pub nano: u64 = 0,
+    pub bytes: u64 = 0,
+    pub admitted: bool = false,
+}
+
+/// The recent record of one deployment or one provider key.
+///
+/// Failures in a row say something about one deployment. A rate limit or a refused key concerns the
+/// provider key, so every model on it waits.
+@derive(Eq, Show)
+pub struct Health {
+    failures: u64 = 0,
+    pause_ns: u64 = 0,
+    pub until: u64 = 0,
+    pub cause: str = "",
+    pub requests: u64 = 0,
+    pub errors: u64 = 0,
+}
+
+pub const FAILURES_TO_PAUSE: u64 = 5
+priv const FIRST_PAUSE_NS: u64 = 30_000_000_000
+priv const LONGEST_PAUSE_NS: u64 = 300_000_000_000
+priv const RATE_LIMIT_PAUSE_NS: u64 = 5_000_000_000
+priv const RATE_LIMIT_LONGEST_NS: u64 = 120_000_000_000
+
+pub struct Live {
+    pub meters: Map<str, Meter> = Map.new(),
+    pub health: Map<str, Health> = Map.new(),
+    /// The last error of each provider, to explain a pause.
+    pub last_errors: Map<str, str> = Map.new(),
+    /// The month `Meter.spent` belongs to, such as `2026-12`.
+    pub month: str = "",
+    pub body_bytes: u64 = 0,
+    pub running: u64 = 0,
+    /// Counters by their full metric name with labels.
+    pub counts: Map<str, u64> = Map.new(),
+}
+
+pub fn month_of(t: std.time.Timestamp) -> str { std.time.format_rfc3339(t)[0..7].clone() }
+
+priv fn first_of_next_month(month: str) -> str {
+    let year = std.num.parse_u64(month[0..4]) ?? 0
+    let m = std.num.parse_u64(month[5..7]) ?? 0
+    if m >= 12 { return "${year + 1}-01-01" }
+    "$year-${if m < 9 { "0" } else { "" }}${m + 1}-01"
+}
+
+pub fn Live.count(mut l: Live, series: str, n: u64) {
+    let i = l.counts.ensure_str(series, 0)
+    l.counts.with_value_mut(i) { mut v => v = v.saturating_add(n) }
+}
+
+/// Starts a new month's spend when the calendar moved on.
+pub fn Live.roll_month(mut l: Live, month: str) {
+    if month <= l.month { return }
+    l.month = month.clone()
+    l.meters.for_each_mut { _, mut m => m.spent = 0 }
+}
+
+/// Holds memory for a request body, or refuses when too much is held already.
+pub fn Live.hold_body(mut l: Live, bytes: u64, max: u64) fails { Refusal } {
+    if l.body_bytes + bytes > max {
+        fail Refusal { status: 503, kind: "overloaded", message: "the gateway is busy, try again shortly", retry_after_ms: 1000 }
+    }
+    l.body_bytes += bytes
+}
+
+pub fn Live.free_body(mut l: Live, bytes: u64) { l.body_bytes = l.body_bytes.saturating_sub(bytes) }
+
+/// Applies a key's limits and holds what the request is expected to use.
+pub fn Live.admit(mut l: Live, k: ApiKey, tokens: u64, nano: u64, now: u64, month: str) -> Ticket fails { Refusal } {
+    l.roll_month(month)
+    let i = l.meters.ensure_str(k.id, Meter {})
+    let m = l.meters.values_view()[i]
+    if k.budget_nano > 0 && m.spent >= k.budget_nano {
+        fail Refusal {
+            status: 429, kind: "insufficient_quota", last_word: true,
+            message: "monthly budget ${usd_text(k.budget_nano)} used up; resets ${first_of_next_month(l.month)}",
+        }
+    }
+    if k.budget_nano > 0 && m.spent.saturating_add(m.reserved) >= k.budget_nano {
+        fail Refusal {
+            status: 429, kind: "rate_limit_exceeded", retry_after_ms: 2000,
+            message: "the rest of this key's monthly budget is held by requests that are still running",
+        }
+    }
+    if k.limits.concurrency > 0 && m.running >= k.limits.concurrency {
+        fail Refusal { status: 429, kind: "rate_limit_exceeded", message: "too many concurrent requests for this key", retry_after_ms: 1000 }
+    }
+    let wait = m.requests.wait(now, 1, k.limits.rpm)
+    if wait > 0 { fail Refusal { status: 429, kind: "rate_limit_exceeded", message: "requests per minute limit reached", retry_after_ms: wait / 1_000_000 + 1 } }
+    wait = m.tokens.wait(now, tokens, k.limits.tpm)
+    if wait > 0 { fail Refusal { status: 429, kind: "rate_limit_exceeded", message: "tokens per minute limit reached", retry_after_ms: wait / 1_000_000 + 1 } }
+    m.requests.take(now, 1, k.limits.rpm)
+    m.tokens.take(now, tokens, k.limits.tpm)
+    m.running += 1
+    m.reserved = m.reserved.saturating_add(nano)
+    l.meters.with_value_mut(i) { mut v => v = m }
+    Ticket { tokens, nano, admitted: true }
+}
+
+/// Ends an admitted request: gives back what was held and charges what was used.
+pub fn Live.settle(mut l: Live, k: ApiKey, t: Ticket, used_tokens: u64, cost_nano: u64) {
+    if !t.admitted { return }
+    let i = l.meters.ensure_str(k.id, Meter {})
+    l.meters.with_value_mut(i) { mut m =>
+        m.running = m.running.saturating_sub(1)
+        m.reserved = m.reserved.saturating_sub(t.nano)
+        m.spent = m.spent.saturating_add(cost_nano)
+        m.tokens.settle(t.tokens, used_tokens, k.limits.tpm)
+    }
+}
+
+// Health
+
+priv fn Live.edit_health(mut l: Live, id: str, change: |mut Health| -> ()) {
+    let i = l.health.ensure_str(id, Health {})
+    l.health.with_value_mut(i, change)
+}
+
+/// When a deployment may be used again: the later of its own pause and its key's.
+pub fn Live.paused_until(l: Live, d: Deployment) -> u64 {
+    let a: u64 = match l.health.get_view_str(d.id) { .Some(h) => h.until, .None => 0 }
+    let b: u64 = match l.health.get_view_str(d.key_id) { .Some(h) => h.until, .None => 0 }
+    std.num.max(a, b)
+}
+
+pub fn Live.succeeded(mut l: Live, d: Deployment) {
+    l.edit_health(d.id) { mut h =>
+        h.requests += 1
+        h.failures = 0
+        h.pause_ns = 0
+    }
+}
+
+priv fn pause(mut h: Health, until: u64, cause: str) {
+    if until > h.until { h.until = until; h.cause = cause.clone() }
+}
+
+/// Records a failed attempt. Only failures that say something about the provider pause it: a bad
+/// request is the client's doing and a cancel is nobody's.
+pub fn Live.failed(mut l: Live, d: Deployment, f: Failure, now: u64) {
+    l.edit_health(d.id) { mut h => h.requests += 1; h.errors += 1 }
+    match f.class {
+        .RateLimited => {
+            let asked = if f.retry_after_ms > 0 { f.retry_after_ms * 1_000_000 } else { RATE_LIMIT_PAUSE_NS }
+            l.edit_health(d.key_id) { mut h => pause(mut h, now + std.num.min(asked, RATE_LIMIT_LONGEST_NS), "rate_limited") }
+        },
+        .UpstreamAuth => if f.status != 403 {
+            l.edit_health(d.key_id) { mut h => pause(mut h, now + LONGEST_PAUSE_NS, "upstream_auth") }
+        } else if d.id != d.key_id {
+            // The key works but may not use this model, so only this model waits.
+            l.edit_health(d.id) { mut h => pause(mut h, now + LONGEST_PAUSE_NS, "upstream_auth") }
+        },
+        .Unavailable | .Timeout | .Connect | .Truncated => l.edit_health(d.id) { mut h =>
+            h.failures += 1
+            if h.failures >= FAILURES_TO_PAUSE {
+                // One that comes back still failing pauses again at once, for twice as long.
+                h.pause_ns = std.num.min(std.num.max(h.pause_ns * 2, FIRST_PAUSE_NS), LONGEST_PAUSE_NS)
+                pause(mut h, now + h.pause_ns, "failures")
+            }
+        },
+        .BadRequest | .ContextLength | .ClientCanceled => (),
+    }
+    if !(f.class is .BadRequest) && !(f.class is .ContextLength) && !(f.class is .ClientCanceled) {
+        let i = l.last_errors.ensure_str(d.provider, "")
+        l.last_errors.with_value_mut(i) { mut e => e = f.message.clone() }
+    }
+}
+
+/// Picks a deployment at random by weight, leaving out those tried, unusable or paused.
+pub fn Live.pick(l: Live, targets: Vec<Deployment>, usable: Vec<bool>, tried: Vec<str>, now: u64, random: u64) -> Option<u64> {
+    let open: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..targets.len() {
+        if !usable[i] || tried.contains(targets[i].id) || l.paused_until(targets[i]) > now { continue }
+        open.push(i)
+        total += targets[i].weight
+    }
+    if total == 0 { return .None }
+    let n = random % total
+    for i in open {
+        if n < targets[i].weight { return .Some(i) }
+        n -= targets[i].weight
+    }
+    .None
+}
+
+/// Explains a route whose every usable deployment is paused, and when the first one is back.
+pub fn Live.explain_pause(l: Live, r: Route, usable: Vec<bool>, now: u64) -> Failure {
+    let first: u64 = 0
+    let providers: Vec<str> = []
+    let errors: Vec<str> = []
+    for i in 0..r.targets.len() {
+        if !usable[i] { continue }
+        let until = l.paused_until(r.targets[i])
+        if first == 0 || until < first { first = until }
+        if providers.contains(r.targets[i].provider) { continue }
+        providers.push(r.targets[i].provider.clone())
+        if l.last_errors.get_view_str(r.targets[i].provider) is .Some(e) { errors.push("${r.targets[i].provider}: $e") }
+    }
+    let secs = std.num.max((first.saturating_sub(now) + SECOND_NS - 1) / SECOND_NS, 1)
+    let message = "${r.name} (provider ${std.text.join(providers, ", ")}) is paused after recent failures; it is tried again in ${secs}s"
+    if errors.len() > 0 { message.push("; last error from ${std.text.join(errors, "; ")}") }
+    Failure { status: 503, class: .Unavailable, message, retry_after_ms: secs * 1000 }
+}
+
+/// The wait before retry `n` (1 for the first): anywhere up to a doubling limit, so that many
+/// clients do not come back together. The provider's own `Retry-After` wins when it is longer and
+/// still within the limit.
+pub fn backoff_ms(n: u64, base_ms: u64, max_ms: u64, retry_after_ms: u64, random: u64) -> u64 {
+    let ceiling = std.num.min(base_ms * (1 << std.num.min(n.saturating_sub(1), 10)), max_ms)
+    let wait = random % (ceiling + 1)
+    if retry_after_ms > wait && retry_after_ms <= max_ms { retry_after_ms } else { wait }
+}

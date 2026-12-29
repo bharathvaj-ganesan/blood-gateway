@@ -1,0 +1,486 @@
+/// Reading what providers answer: complete replies, stream events, usage and errors.
+namespace blood_gateway
+
+/// A complete answer in provider-neutral form.
+@derive(Eq, Show)
+pub struct Reply {
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub calls: Vec<ToolCall> = [],
+    pub finish: Finish = .Stop,
+    pub usage: Usage = Usage {},
+}
+
+/// One step of a streamed answer.
+@derive(Eq, Show)
+pub enum Event {
+    /// An event already in the client's format, forwarded as it is.
+    Raw { name: str, data: str },
+    Text { text: str },
+    Reasoning { text: str },
+    ToolStart { index: u64, id: str, name: str },
+    ToolArgs { index: u64, args: str },
+    UsageSoFar { usage: Usage },
+    Finished { finish: Finish },
+    Failed { failure: Failure },
+}
+
+// Usage
+
+/// Dollars as billionths of a dollar, and 0 for anything that is not a positive amount.
+pub fn nano_of_usd(usd: f64) -> u64 {
+    if usd > 0.0 && usd < 1_000_000.0 { (usd * 1_000_000_000.0 + 0.5).to_u64() } else { 0 }
+}
+
+pub fn json_f64(n: std.json.DocNode, key: str) -> f64 {
+    match n.get(key) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+}
+
+priv fn nested_count(n: std.json.DocNode, key: str, inner: str) -> u64 {
+    match n.get(key) { .Some(v) => json_count(v, inner), .None => 0 }
+}
+
+/// OpenRouter and some others put the cost of the request next to the token counts.
+priv fn reported_cost(u: std.json.DocNode) -> u64 {
+    let usd = json_f64(u, "cost")
+    if json_bool(u, "is_byok") {
+        if u.get("cost_details") is .Some(d) { usd = usd + json_f64(d, "upstream_inference_cost") }
+    }
+    nano_of_usd(usd)
+}
+
+/// Reads a usage object from any of the APIs: OpenAI chat, OpenAI responses, Anthropic or Gemini.
+pub fn usage_of(kind: Kind, u: std.json.DocNode) -> Usage {
+    if u.get("promptTokenCount") is .Some(_) || kind is .Gemini {
+        let thoughts = json_count(u, "thoughtsTokenCount")
+        return Usage {
+            input: json_count(u, "promptTokenCount"),
+            output: json_count(u, "candidatesTokenCount") + thoughts,
+            cached: json_count(u, "cachedContentTokenCount"),
+            reasoning: thoughts,
+        }
+    }
+    if u.get("prompt_tokens") is .Some(_) {
+        return Usage {
+            input: json_count(u, "prompt_tokens"),
+            output: json_count(u, "completion_tokens"),
+            cached: nested_count(u, "prompt_tokens_details", "cached_tokens"),
+            reasoning: nested_count(u, "completion_tokens_details", "reasoning_tokens"),
+            cost_nano: reported_cost(u),
+        }
+    }
+    if kind is .Anthropic {
+        // Anthropic counts cached tokens apart from input_tokens.
+        let read = json_count(u, "cache_read_input_tokens")
+        let write = json_count(u, "cache_creation_input_tokens")
+        return Usage { input: json_count(u, "input_tokens") + read + write, output: json_count(u, "output_tokens"), cached: read, cache_write: write }
+    }
+    Usage {
+        input: json_count(u, "input_tokens"),
+        output: json_count(u, "output_tokens"),
+        cached: nested_count(u, "input_tokens_details", "cached_tokens"),
+        reasoning: nested_count(u, "output_tokens_details", "reasoning_tokens"),
+        cost_nano: reported_cost(u),
+    }
+}
+
+/// Finds the usage in a native reply or stream event of any API, looking where each one puts it.
+pub fn usage_anywhere(kind: Kind, root: std.json.DocNode) -> Usage {
+    let total = Usage {}
+    for key in ["usage", "usageMetadata"] {
+        if root.get(key) is .Some(u) { if u.is_object() { total = total.merge(usage_of(kind, u)) } }
+    }
+    for outer in ["message", "response"] {
+        if root.get(outer) is .Some(m) {
+            if m.get("usage") is .Some(u) { if u.is_object() { total = total.merge(usage_of(kind, u)) } }
+        }
+    }
+    total
+}
+
+// Complete replies
+
+priv fn openai_finish(s: str) -> Finish {
+    match s {
+        "length" => .Length,
+        "tool_calls" | "function_call" => .ToolCalls,
+        "content_filter" => .ContentFilter,
+        _ => .Stop,
+    }
+}
+
+priv fn anthropic_finish(s: str, saw_tools: bool) -> Finish {
+    match s {
+        "max_tokens" | "model_context_window_exceeded" => .Length,
+        "tool_use" => .ToolCalls,
+        "refusal" => .ContentFilter,
+        _ => if saw_tools { .ToolCalls } else { .Stop },
+    }
+}
+
+priv fn gemini_finish(s: str, saw_tools: bool) -> Finish {
+    match s {
+        "MAX_TOKENS" => .Length,
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" => .ContentFilter,
+        _ => if saw_tools { .ToolCalls } else { .Stop },
+    }
+}
+
+/// Reads a complete answer from a provider of `kind`.
+pub fn read_reply(kind: Kind, root: std.json.DocNode) -> Reply {
+    let r = Reply { usage: usage_anywhere(kind, root) }
+    match kind {
+        .OpenAi => {
+            let .Some(choices) = root.get("choices") else { return r }
+            let .Some(c) = choices.at(0) else { return r }
+            r.finish = openai_finish(json_text(c, "finish_reason"))
+            let .Some(m) = c.get("message") else { return r }
+            r.text = json_text(m, "content")
+            r.reasoning = json_text(m, "reasoning_content")
+            if m.get("tool_calls") is .Some(calls) {
+                let it = calls.elems()
+                while it.next(calls) is .Some(tc) {
+                    let .Some(f) = tc.get("function") else { continue }
+                    r.calls.push(ToolCall { id: json_text(tc, "id"), name: json_text(f, "name"), args: json_text(f, "arguments") })
+                }
+            }
+        },
+        .Anthropic => {
+            if root.get("content") is .Some(content) {
+                let it = content.elems()
+                while it.next(content) is .Some(b) {
+                    match json_text(b, "type") {
+                        "text" => r.text.push(json_text(b, "text")),
+                        "thinking" => r.reasoning.push(json_text(b, "thinking")),
+                        "tool_use" => r.calls.push(ToolCall { id: json_text(b, "id"), name: json_text(b, "name"), args: or_empty_object(json_raw(b, "input")) }),
+                        _ => (),
+                    }
+                }
+            }
+            r.finish = anthropic_finish(json_text(root, "stop_reason"), r.calls.len() > 0)
+        },
+        .Gemini => {
+            let .Some(candidates) = root.get("candidates") else { return r }
+            let .Some(c) = candidates.at(0) else { return r }
+            if c.get("content") is .Some(content) {
+                if content.get("parts") is .Some(parts) {
+                    let it = parts.elems()
+                    while it.next(parts) is .Some(p) {
+                        if p.get("functionCall") is .Some(f) {
+                            let n = r.calls.len()
+                            r.calls.push(ToolCall { id: gemini_call_id(f, n), name: json_text(f, "name"), args: or_empty_object(json_raw(f, "args")) })
+                        } else if json_bool(p, "thought") {
+                            r.reasoning.push(json_text(p, "text"))
+                        } else {
+                            r.text.push(json_text(p, "text"))
+                        }
+                    }
+                }
+            }
+            let reason = json_text(c, "finishReason")
+            r.finish = gemini_finish(reason, r.calls.len() > 0)
+        },
+    }
+    r
+}
+
+priv fn or_empty_object(s: str) -> str { if s.is_empty() { "{}" } else { s.clone() } }
+
+/// Gemini often leaves out call ids, which the other APIs need.
+priv fn gemini_call_id(f: std.json.DocNode, n: u64) -> str {
+    let id = json_text(f, "id")
+    if id.is_empty() { "call_$n" } else { id }
+}
+
+// Streams
+
+/// Turns the events of one provider stream into [[Event]]s.
+pub struct Decoder {
+    kind: Kind,
+    /// Whether the client speaks this provider's format, so events pass through unread.
+    raw: bool,
+    /// Whether the client asked for the usage event that the gateway always asks for.
+    want_usage: bool,
+    usage: Usage = Usage {},
+    stop: str = "",
+    finished: bool = false,
+    done: bool = false,
+    /// Tool calls so far, and for each the provider's own index.
+    tools: Vec<u64> = [],
+}
+
+pub fn Decoder.new(kind: Kind, format: Kind, want_usage: bool) -> Decoder {
+    Decoder { kind, raw: kind == format, want_usage }
+}
+
+/// Whether the stream said it is complete.
+pub fn Decoder.is_done(d: Decoder) -> bool { d.done }
+
+priv fn stream_failure(class: Class, message: str) -> Event {
+    let shown = if message.is_empty() { "the provider reported an error" } else { short_text(message, 500) }
+    .Failed { failure: Failure { status: if class is .RateLimited { 429 } else { 502 }, class, message: shown } }
+}
+
+/// At most `max` bytes of `s`, cut at a character.
+pub fn short_text(s: str, max: u64) -> str {
+    if s.len() <= max { s.clone() } else { s[0..s.floor_char_boundary(max)].clone() }
+}
+
+/// Reads one event and appends what it means to `out`.
+pub fn Decoder.read(mut d: Decoder, name: str, data: str, mut out: Vec<Event>) {
+    match d.kind {
+        .OpenAi => openai_event(mut d, data, mut out),
+        .Anthropic => anthropic_event(mut d, name, data, mut out),
+        .Gemini => gemini_event(mut d, data, mut out),
+    }
+}
+
+/// The provider closed the stream. Fails when it did so before the answer was complete.
+pub fn Decoder.close(mut d: Decoder, mut out: Vec<Event>) {
+    if d.done { return }
+    d.done = true
+    match d.kind {
+        // Some servers skip the closing `[DONE]`.
+        .OpenAi => if d.finished { return },
+        // Gemini has no closing event: the last chunk names the reason.
+        .Gemini => if !d.stop.is_empty() {
+            out.push(.Finished { finish: gemini_finish(d.stop, d.tools.len() > 0) })
+            out.push(.UsageSoFar { usage: d.usage })
+            return
+        },
+        .Anthropic => (),
+    }
+    out.push(.Failed { failure: Failure { status: 502, class: .Truncated, message: "the provider's stream ended before the answer was complete" } })
+}
+
+priv fn openai_event(mut d: Decoder, data: str, mut out: Vec<Event>) {
+    if data == "[DONE]" { d.done = true; d.finished = true; return }
+    // Most chunks are one token: skip parsing them when they can be forwarded as they are.
+    let plain = !data.contains("\"usage\"") && !data.contains("\"finish_reason\":\"") && !data.contains("\"finish_reason\": \"") && !data.contains("\"error\"")
+    if d.raw && plain { out.push(.Raw { name: "", data: data.clone() }); return }
+    let doc = try { std.json.Doc.parse(data)? } catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    if root.get("error") is .Some(e) {
+        if !e.is_null() && root.get("choices").is_none() {
+            d.done = true
+            let class = if json_u64(e, "code") == .Some(429) { Class.RateLimited } else { Class.Unavailable }
+            out.push(stream_failure(class, json_text(e, "message")))
+            return
+        }
+    }
+    let usage: Option<Usage> = match root.get("usage") {
+        .Some(u) => if u.is_object() { .Some(usage_of(.OpenAi, u)) } else { .None },
+        .None => .None,
+    }
+    let choices: u64 = match root.get("choices") { .Some(c) => c.len(), .None => 0 }
+    if d.raw && (choices > 0 || usage.is_none() || d.want_usage) { out.push(.Raw { name: "", data: data.clone() }) }
+    if root.get("choices") is .Some(list) {
+        if list.at(0) is .Some(c) {
+            if !d.raw { if c.get("delta") is .Some(delta) { openai_delta(mut d, delta, mut out) } }
+            let reason = json_text(c, "finish_reason")
+            if !reason.is_empty() {
+                d.finished = true
+                out.push(.Finished { finish: openai_finish(reason) })
+            }
+        }
+    }
+    if usage is .Some(u) { out.push(.UsageSoFar { usage: u }) }
+}
+
+priv fn openai_delta(mut d: Decoder, delta: std.json.DocNode, mut out: Vec<Event>) {
+    let reasoning = json_text(delta, "reasoning_content")
+    if !reasoning.is_empty() { out.push(.Reasoning { text: reasoning }) }
+    let text = json_text(delta, "content")
+    if !text.is_empty() { out.push(.Text { text }) }
+    let .Some(calls) = delta.get("tool_calls") else { return }
+    let it = calls.elems()
+    while it.next(calls) is .Some(tc) {
+        let index = json_u64(tc, "index") ?? 0
+        let id = json_text(tc, "id")
+        let f_name = match tc.get("function") { .Some(f) => json_text(f, "name"), .None => "" }
+        let args = match tc.get("function") { .Some(f) => json_text(f, "arguments"), .None => "" }
+        if !d.tools.contains(index) {
+            d.tools.push(index)
+            out.push(.ToolStart { index, id, name: f_name })
+        }
+        if !args.is_empty() { out.push(.ToolArgs { index, args }) }
+    }
+}
+
+priv fn anthropic_event(mut d: Decoder, name: str, data: str, mut out: Vec<Event>) {
+    if d.raw && name == "content_block_delta" { out.push(.Raw { name: name.clone(), data: data.clone() }); return }
+    let doc = try { std.json.Doc.parse(data)? } catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let kind = json_text(root, "type")
+    if d.raw && kind != "error" { out.push(.Raw { name: kind.clone(), data: data.clone() }) }
+    match kind {
+        "message_start" => d.usage = d.usage.merge(usage_anywhere(.Anthropic, root)),
+        "content_block_start" => if !d.raw {
+            let .Some(b) = root.get("content_block") else { return }
+            if json_text(b, "type") == "tool_use" {
+                let index = d.tools.len()
+                d.tools.push(json_u64(root, "index") ?? 0)
+                out.push(.ToolStart { index, id: json_text(b, "id"), name: json_text(b, "name") })
+            }
+        },
+        "content_block_delta" => if !d.raw {
+            let .Some(delta) = root.get("delta") else { return }
+            match json_text(delta, "type") {
+                "text_delta" => out.push(.Text { text: json_text(delta, "text") }),
+                "thinking_delta" => out.push(.Reasoning { text: json_text(delta, "thinking") }),
+                "input_json_delta" => {
+                    let args = json_text(delta, "partial_json")
+                    let block = json_u64(root, "index") ?? 0
+                    if !args.is_empty() {
+                        for i in 0..d.tools.len() { if d.tools[i] == block { out.push(.ToolArgs { index: i, args: args.clone() }) } }
+                    }
+                },
+                _ => (),
+            }
+        },
+        "message_delta" => {
+            if root.get("delta") is .Some(delta) {
+                let stop = json_text(delta, "stop_reason")
+                if !stop.is_empty() { d.stop = stop }
+            }
+            if root.get("usage") is .Some(u) { d.usage = d.usage.merge(message_delta_usage(d.usage, u)) }
+        },
+        "message_stop" => {
+            d.done = true
+            out.push(.Finished { finish: anthropic_finish(d.stop, d.tools.len() > 0) })
+            out.push(.UsageSoFar { usage: d.usage })
+        },
+        "error" => {
+            d.done = true
+            let class: Class = .Unavailable
+            let message = ""
+            if root.get("error") is .Some(e) {
+                message = json_text(e, "message")
+                if json_text(e, "type") == "rate_limit_error" { class = .RateLimited }
+            }
+            out.push(stream_failure(class, message))
+        },
+        _ => (),
+    }
+}
+
+/// `message_delta` may repeat only some of the counts, so missing cache counts keep the known ones.
+priv fn message_delta_usage(known: Usage, u: std.json.DocNode) -> Usage {
+    let read = std.num.max(json_count(u, "cache_read_input_tokens"), known.cached)
+    let write = std.num.max(json_count(u, "cache_creation_input_tokens"), known.cache_write)
+    let fresh = std.num.max(json_count(u, "input_tokens"), known.input.saturating_sub(known.cached + known.cache_write))
+    Usage { input: fresh + read + write, output: json_count(u, "output_tokens"), cached: read, cache_write: write }
+}
+
+priv fn gemini_event(mut d: Decoder, data: str, mut out: Vec<Event>) {
+    let doc = try { std.json.Doc.parse(data)? } catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    if root.get("error") is .Some(e) {
+        d.done = true
+        let class = if json_text(e, "status") == "RESOURCE_EXHAUSTED" { Class.RateLimited } else { Class.Unavailable }
+        out.push(stream_failure(class, json_text(e, "message")))
+        return
+    }
+    d.usage = d.usage.merge(usage_anywhere(.Gemini, root))
+    let .Some(candidates) = root.get("candidates") else { return }
+    let .Some(c) = candidates.at(0) else { return }
+    if c.get("content") is .Some(content) {
+        if content.get("parts") is .Some(parts) {
+            let it = parts.elems()
+            while it.next(parts) is .Some(p) {
+                if p.get("functionCall") is .Some(f) {
+                    let index = d.tools.len()
+                    d.tools.push(index)
+                    out.push(.ToolStart { index, id: gemini_call_id(f, index), name: json_text(f, "name") })
+                    out.push(.ToolArgs { index, args: or_empty_object(json_raw(f, "args")) })
+                    continue
+                }
+                let text = json_text(p, "text")
+                if text.is_empty() { continue }
+                if json_bool(p, "thought") { out.push(.Reasoning { text }) } else { out.push(.Text { text }) }
+            }
+        }
+    }
+    let reason = json_text(c, "finishReason")
+    if !reason.is_empty() { d.stop = reason }
+}
+
+// Errors
+
+/// Reads a provider's error answer.
+pub fn read_error(kind: Kind, status: u16, body: [u8], retry_after_ms: u64) -> Failure {
+    let class = Class.of_status(status)
+    let message = ""
+    let code = ""
+    if body.len > 0 {
+        let doc: Option<std.json.Doc> = try { .Some(std.json.Doc.parse_bytes(body)?) } catch { std.json.Bad { .. } => .None }
+        if doc is .Some(parsed) {
+            // Gemini's stream endpoint wraps its error in an array.
+            let root = parsed.root().at(0) ?? parsed.root()
+            if root.get("error") is .Some(e) {
+                message = e.as_str() ?? json_text(e, "message")
+                code = json_text(e, "code")
+                if kind is .Gemini && json_text(e, "status") == "RESOURCE_EXHAUSTED" { class = .RateLimited }
+            }
+        }
+    }
+    if message.is_empty() { message = http.reason(status) }
+    message = short_text(message, 500)
+    // Gemini answers 400 to a key it does not know.
+    if kind is .Gemini && status == 400 && message.starts_with("API key") { class = .UpstreamAuth }
+    if class is .BadRequest && (code == "context_length_exceeded" || says_too_long(message)) { class = .ContextLength }
+    Failure { status, class, message, retry_after_ms }
+}
+
+priv fn says_too_long(message: str) -> bool {
+    let low = ascii_lower(message)
+    for words in ["context length", "context_length", "too long", "maximum context", "too many tokens"] {
+        if low.contains(words) { return true }
+    }
+    false
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.of_str(s)
+    for i in 0..out.len() { out[i] = std.text.ascii_lower(out[i]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The wait a `Retry-After` header asks for: seconds, or an HTTP date.
+pub fn retry_after_ms(value: str, now: std.time.Timestamp) -> u64 {
+    let v = value.trim()
+    if v.is_empty() { return 0 }
+    let secs = std.num.parse_f64(v) ?? -1.0
+    if secs >= 0.0 { return if secs > 86_400.0 { 86_400_000 } else { (secs * 1000.0).to_u64() } }
+    match http.parse_date(v) {
+        .Some(at) => if at.ns > now.ns { std.num.min((at.ns - now.ns).to_u64() / 1_000_000, 86_400_000) } else { 0 },
+        .None => 0,
+    }
+}
+
+// Embeddings
+
+/// An embeddings answer in the OpenAI shape, and its usage.
+pub fn read_embeddings(kind: Kind, body: [u8], model: str, input_bytes: u64) -> (Vec<u8>, Usage) fails { BadRequest } {
+    let doc = try { std.json.Doc.parse_bytes(body)? } catch { std.json.Bad { .. } => fail BadRequest { message: "unreadable answer from the provider" } }
+    let root = doc.root()
+    let estimate = Usage { input: tokens_of_bytes(input_bytes), estimated: true }
+    if !(kind is .Gemini) {
+        let u = usage_anywhere(kind, root)
+        return (rewrite_object(root, [("model", quoted(model))], []), if u.input > 0 { u } else { estimate })
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len + 256)
+    out.push_str("{\"object\":\"list\",\"data\":[")
+    if root.get("embeddings") is .Some(list) {
+        let it = list.elems()
+        let i: u64 = 0
+        while it.next(list) is .Some(e) {
+            if i > 0 { out.push_byte(',') }
+            let values = json_raw(e, "values")
+            out.push_str("{\"object\":\"embedding\",\"index\":$i,\"embedding\":${if values.is_empty() { "[]" } else { values }}}")
+            i += 1
+        }
+    }
+    out.push_str("],\"model\":${quoted(model)},\"usage\":{\"prompt_tokens\":${estimate.input},\"total_tokens\":${estimate.input}}}")
+    (out.into_vec(), estimate)
+}

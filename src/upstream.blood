@@ -1,0 +1,442 @@
+/// Building the request a provider receives, in that provider's own API.
+namespace blood_gateway
+
+/// The parts of a configured model that shape its requests.
+pub struct Target {
+    pub kind: Kind,
+    pub base_url: str,
+    /// The provider's name for the model.
+    pub model: str,
+    pub no_stream_options: bool = false,
+    pub reasoning: bool = false,
+    pub default_max_tokens: u64 = 0,
+}
+
+/// What to send: `path` is appended to the provider's base URL.
+@derive(Eq)
+pub struct UpstreamRequest {
+    pub path: str,
+    pub body: Vec<u8>,
+    /// Fields the client used that this provider has no equivalent for.
+    pub dropped: Vec<str> = [],
+}
+
+pub fn build_chat(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
+    match t.kind {
+        .OpenAi => if r.format is .OpenAi { forward_openai(t, r)? } else { to_openai(t, r)? },
+        .Anthropic => if r.format is .Anthropic { forward_anthropic(t, r)? } else { to_anthropic(t, r)? },
+        .Gemini => to_gemini(t, r)?,
+    }
+}
+
+priv fn parsed(raw: [u8]) -> std.json.Doc fails { BadRequest } {
+    try { std.json.Doc.parse_bytes(raw)? } catch { std.json.Bad { .. } => fail BadRequest { message: "body is not valid JSON" } }
+}
+
+priv fn forward_openai(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
+    let doc = parsed(r.raw)?
+    let set: Vec<(str, str)> = [("model", quoted(t.model))]
+    if r.stream && !t.no_stream_options { set.push(("stream_options", "{\"include_usage\":true}")) }
+    // `include_reasoning` is this gateway's own field, and OpenAI refuses fields it does not know.
+    UpstreamRequest { path: "/chat/completions", body: rewrite_object(doc.root(), set, ["include_reasoning"]) }
+}
+
+priv fn forward_anthropic(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
+    let doc = parsed(r.raw)?
+    UpstreamRequest { path: "/v1/messages", body: rewrite_object(doc.root(), [("model", quoted(t.model))], []) }
+}
+
+/// The names in `fields` that are not in `known`, sorted.
+priv fn unknown_fields(fields: Vec<str>, known: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in fields {
+        let found = false
+        for k in known { if k == f { found = true } }
+        if !found { out.push(f.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Adds `reasoning_effort` to the dropped fields when the model is configured as unable to reason.
+priv fn with_effort(move dropped: Vec<str>, t: Target, c: Canon) -> Vec<str> {
+    if !t.reasoning && !c.effort.is_empty() { dropped.push("reasoning_effort") }
+    dropped
+}
+
+priv fn tool_args(args: str) -> str { if is_json_object(args) { args.clone() } else { "{}" } }
+
+/// Splits a `data:` URL into its media type and base64 data.
+pub fn split_data_url(url: str) -> Option<(str, str)> {
+    if !url.starts_with("data:") { return .None }
+    let comma = url.find(",") ?? url.len()
+    if comma == url.len() { return .None }
+    let meta: view str = url[5..comma]
+    if !meta.ends_with(";base64") { return .None }
+    .Some((meta[..meta.len() - 7].clone(), url[comma + 1..url.len()].clone()))
+}
+
+// To an OpenAI-compatible server
+
+priv fn to_openai(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
+    let c = r.canon()?
+    let b = std.bytes.Bytes.with_capacity(r.raw.len() + 256)
+    b.push_str("{\"model\":${quoted(t.model)},\"messages\":[")
+    for i in 0..c.messages.len() {
+        if i > 0 { b.push_byte(',') }
+        openai_message(mut b, c.messages[i])
+    }
+    b.push_byte(']')
+    if c.tools.len() > 0 {
+        b.push_str(",\"tools\":[")
+        for i in 0..c.tools.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"type\":\"function\",\"function\":{\"name\":${quoted(c.tools[i].name)},\"description\":${quoted(c.tools[i].description)}")
+            if !c.tools[i].schema.is_empty() { b.push_str(",\"parameters\":${c.tools[i].schema}") }
+            b.push_str("}}")
+        }
+        b.push_byte(']')
+        match c.choice {
+            .Unset => (),
+            .Auto => b.push_str(",\"tool_choice\":\"auto\""),
+            .Never => b.push_str(",\"tool_choice\":\"none\""),
+            .Required => b.push_str(",\"tool_choice\":\"required\""),
+            .Named { name } => b.push_str(",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":${quoted(name)}}}"),
+        }
+    }
+    if r.max_tokens is .Some(n) {
+        // OpenAI's newer models refuse `max_tokens`; most compatible servers know only that name.
+        let field = if t.base_url.contains("api.openai.com") { "max_completion_tokens" } else { "max_tokens" }
+        b.push_str(",\"$field\":$n")
+    }
+    if !c.temperature.is_empty() { b.push_str(",\"temperature\":${c.temperature}") }
+    if !c.top_p.is_empty() { b.push_str(",\"top_p\":${c.top_p}") }
+    if c.stop.len() > 0 { b.push_str(",\"stop\":${string_list(c.stop)}") }
+    if r.stream {
+        b.push_str(",\"stream\":true")
+        if !t.no_stream_options { b.push_str(",\"stream_options\":{\"include_usage\":true}") }
+    }
+    b.push_byte('}')
+    let known = ["model", "messages", "tools", "tool_choice", "max_tokens", "temperature", "top_p", "stop", "stream"]
+    UpstreamRequest { path: "/chat/completions", body: b.into_vec(), dropped: unknown_fields(c.fields, known) }
+}
+
+pub fn string_list(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(quoted(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn openai_message(mut b: std.bytes.Bytes, m: Message) {
+    let role = match m.role { .System => "system", .User => "user", .Assistant => "assistant", .Tool => "tool" }
+    b.push_str("{\"role\":\"$role\",\"content\":")
+    let has_image = false
+    for p in m.parts { if p is .Image { .. } { has_image = true } }
+    if has_image {
+        b.push_byte('[')
+        for i in 0..m.parts.len() {
+            if i > 0 { b.push_byte(',') }
+            match m.parts[i] {
+                .Text { text } => b.push_str("{\"type\":\"text\",\"text\":${quoted(text)}}"),
+                .Image { url } => b.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":${quoted(url)}}}"),
+            }
+        }
+        b.push_byte(']')
+    } else if m.parts.len() == 0 && m.calls.len() > 0 {
+        b.push_str("null")
+    } else {
+        std.json.push_str(mut b, m.text())
+    }
+    if m.calls.len() > 0 {
+        b.push_str(",\"tool_calls\":[")
+        for i in 0..m.calls.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"id\":${quoted(m.calls[i].id)},\"type\":\"function\",\"function\":{\"name\":${quoted(m.calls[i].name)},\"arguments\":${quoted(m.calls[i].args)}}}")
+        }
+        b.push_byte(']')
+    }
+    if m.role is .Tool { b.push_str(",\"tool_call_id\":${quoted(m.call_id)}") }
+    b.push_byte('}')
+}
+
+// To Anthropic
+
+/// Thinking tokens for an effort level.
+priv fn effort_budget(effort: str) -> u64 {
+    match effort { "minimal" => 512, "low" => 1024, "medium" => 4096, "high" => 16384, _ => 0 }
+}
+
+priv fn to_anthropic(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
+    let c = r.canon()?
+    if c.n > 1 { fail BadRequest { message: "n > 1 is not supported by this provider" } }
+    let system = ""
+    // Anthropic wants alternating roles, so neighbours with the same role become one message.
+    let turns: Vec<(str, str)> = []
+    for m in c.messages {
+        if m.role is .System {
+            if !system.is_empty() { system.push("\n\n") }
+            system.push(m.text())
+            continue
+        }
+        let role = if m.role is .Assistant { "assistant" } else { "user" }
+        add_turn(mut turns, role, anthropic_blocks(m))
+    }
+    let b = std.bytes.Bytes.with_capacity(r.raw.len() + 256)
+    b.push_str("{\"model\":${quoted(t.model)},\"messages\":[")
+    for i in 0..turns.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"role\":\"${turns[i].0}\",\"content\":[")
+        b.push_str(turns[i].1)
+        b.push_str("]}")
+    }
+    b.push_byte(']')
+    if !system.is_empty() { b.push_str(",\"system\":${quoted(system)}") }
+    if c.tools.len() > 0 && !(c.choice is .Never) {
+        b.push_str(",\"tools\":[")
+        for i in 0..c.tools.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"name\":${quoted(c.tools[i].name)}")
+            if !c.tools[i].description.is_empty() { b.push_str(",\"description\":${quoted(c.tools[i].description)}") }
+            b.push_str(",\"input_schema\":")
+            b.push_str(if c.tools[i].schema.is_empty() { "{\"type\":\"object\",\"properties\":{}}" } else { c.tools[i].schema.clone() })
+            b.push_byte('}')
+        }
+        b.push_byte(']')
+        match c.choice {
+            .Unset | .Never => (),
+            .Auto => b.push_str(",\"tool_choice\":{\"type\":\"auto\"}"),
+            .Required => b.push_str(",\"tool_choice\":{\"type\":\"any\"}"),
+            .Named { name } => b.push_str(",\"tool_choice\":{\"type\":\"tool\",\"name\":${quoted(name)}}"),
+        }
+    }
+    let max_tokens = r.max_tokens ?? t.default_max_tokens
+    if max_tokens == 0 { max_tokens = 4096 }
+    let budget = if t.reasoning { effort_budget(c.effort) } else { 0 }
+    if budget > 0 {
+        budget = std.num.max(budget, 1024)
+        // The budget counts toward max_tokens, and sampling settings are not allowed with thinking.
+        if max_tokens <= budget { max_tokens = budget + 1024 }
+        b.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$budget}")
+    } else {
+        if !c.temperature.is_empty() { b.push_str(",\"temperature\":${c.temperature}") }
+        if !c.top_p.is_empty() { b.push_str(",\"top_p\":${c.top_p}") }
+    }
+    b.push_str(",\"max_tokens\":$max_tokens")
+    if c.stop.len() > 0 { b.push_str(",\"stop_sequences\":${string_list(c.stop)}") }
+    if r.stream { b.push_str(",\"stream\":true") }
+    b.push_byte('}')
+    let known = [
+        "model", "messages", "tools", "tool_choice", "max_tokens", "max_completion_tokens", "temperature", "top_p",
+        "stop", "stream", "stream_options", "reasoning_effort", "n", "include_reasoning", "parallel_tool_calls",
+    ]
+    UpstreamRequest { path: "/v1/messages", body: b.into_vec(), dropped: with_effort(unknown_fields(c.fields, known), t, c) }
+}
+
+/// Appends comma-separated JSON items to the last turn if it has the same role, else starts one.
+priv fn add_turn(mut turns: Vec<(str, str)>, role: str, items: str) {
+    if items.is_empty() { return }
+    if turns.len() > 0 {
+        let last = turns.len() - 1
+        if turns[last].0 == role {
+            turns[last].1.push(",")
+            turns[last].1.push(items)
+            return
+        }
+    }
+    turns.push((role.clone(), items.clone()))
+}
+
+priv fn add_item(mut out: str, item: str) {
+    if !out.is_empty() { out.push(",") }
+    out.push(item)
+}
+
+priv fn anthropic_blocks(m: Message) -> str {
+    let out = ""
+    if m.role is .Tool {
+        return "{\"type\":\"tool_result\",\"tool_use_id\":${quoted(m.call_id)},\"content\":${quoted(m.text())}}"
+    }
+    for p in m.parts {
+        match p {
+            .Text { text } => if !text.is_empty() { add_item(mut out, "{\"type\":\"text\",\"text\":${quoted(text)}}") },
+            .Image { url } => match split_data_url(url) {
+                .Some(pair) => add_item(mut out, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${quoted(pair.0)},\"data\":${quoted(pair.1)}}}"),
+                .None => add_item(mut out, "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":${quoted(url)}}}"),
+            },
+        }
+    }
+    for tc in m.calls {
+        add_item(mut out, "{\"type\":\"tool_use\",\"id\":${quoted(tc.id)},\"name\":${quoted(tc.name)},\"input\":${tool_args(tc.args)}}")
+    }
+    out
+}
+
+// To Gemini
+
+priv fn to_gemini(t: Target, r: ChatRequest) -> UpstreamRequest fails { BadRequest } {
+    let c = r.canon()?
+    if c.n > 1 { fail BadRequest { message: "n > 1 is not supported by this provider" } }
+    let system = ""
+    let turns: Vec<(str, str)> = []
+    let names: Vec<(str, str)> = [] // tool call id -> function name, which Gemini wants on results
+    for m in c.messages {
+        for tc in m.calls { names.push((tc.id.clone(), tc.name.clone())) }
+        match m.role {
+            .System => add_item(mut system, "{\"text\":${quoted(m.text())}}"),
+            .User | .Assistant => add_turn(mut turns, if m.role is .User { "user" } else { "model" }, gemini_parts(m)),
+            .Tool => {
+                let name = m.name.clone()
+                for i in 0..names.len() { if names[i].0 == m.call_id { name = names[i].1.clone() } }
+                let text = m.text()
+                let response = if is_json_object(text) { text.clone() } else { "{\"result\":${quoted(text)}}" }
+                add_turn(mut turns, "user", "{\"functionResponse\":{\"name\":${quoted(name)},\"response\":$response}}")
+            },
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(r.raw.len() + 256)
+    b.push_str("{\"contents\":[")
+    for i in 0..turns.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"role\":\"${turns[i].0}\",\"parts\":[")
+        b.push_str(turns[i].1)
+        b.push_str("]}")
+    }
+    b.push_byte(']')
+    if !system.is_empty() { b.push_str(",\"systemInstruction\":{\"parts\":[$system]}") }
+    if c.tools.len() > 0 {
+        b.push_str(",\"tools\":[{\"functionDeclarations\":[")
+        for i in 0..c.tools.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"name\":${quoted(c.tools[i].name)}")
+            if !c.tools[i].description.is_empty() { b.push_str(",\"description\":${quoted(c.tools[i].description)}") }
+            if !c.tools[i].schema.is_empty() { b.push_str(",\"parametersJsonSchema\":${c.tools[i].schema}") }
+            b.push_byte('}')
+        }
+        b.push_str("]}]")
+        match c.choice {
+            .Unset => (),
+            .Auto => b.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"AUTO\"}}"),
+            .Never => b.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"NONE\"}}"),
+            .Required => b.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}}"),
+            .Named { name } => b.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[${quoted(name)}]}}"),
+        }
+    }
+    b.push_str(",\"generationConfig\":{")
+    let gen = ""
+    let max_tokens = r.max_tokens ?? t.default_max_tokens
+    if max_tokens > 0 { add_item(mut gen, "\"maxOutputTokens\":$max_tokens") }
+    if !c.temperature.is_empty() { add_item(mut gen, "\"temperature\":${c.temperature}") }
+    if !c.top_p.is_empty() { add_item(mut gen, "\"topP\":${c.top_p}") }
+    if c.stop.len() > 0 { add_item(mut gen, "\"stopSequences\":${string_list(c.stop)}") }
+    gemini_format(c.response_format, mut gen)
+    if t.reasoning {
+        if !c.effort.is_empty() {
+            let budget = effort_budget(c.effort) // "none" gives 0, which turns thinking off
+            add_item(mut gen, "\"thinkingConfig\":{\"thinkingBudget\":$budget,\"includeThoughts\":${r.include_reasoning && budget > 0}}")
+        } else if r.include_reasoning {
+            add_item(mut gen, "\"thinkingConfig\":{\"thinkingBudget\":-1,\"includeThoughts\":true}")
+        }
+    }
+    b.push_str(gen)
+    b.push_str("}}")
+    let known = [
+        "model", "messages", "tools", "tool_choice", "max_tokens", "max_completion_tokens", "temperature", "top_p",
+        "stop", "stream", "stream_options", "reasoning_effort", "n", "include_reasoning", "response_format",
+        "parallel_tool_calls",
+    ]
+    let action = if r.stream { "streamGenerateContent?alt=sse" } else { "generateContent" }
+    UpstreamRequest {
+        path: "/v1beta/models/${path_segment(t.model)}:$action",
+        body: b.into_vec(),
+        dropped: with_effort(unknown_fields(c.fields, known), t, c),
+    }
+}
+
+priv fn gemini_format(raw: str, mut gen: str) {
+    if raw.is_empty() { return }
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return }
+    match json_text(doc.root(), "type") {
+        "json_object" => add_item(mut gen, "\"responseMimeType\":\"application/json\""),
+        "json_schema" => {
+            add_item(mut gen, "\"responseMimeType\":\"application/json\"")
+            if doc.root().get("json_schema") is .Some(s) {
+                let schema = json_raw(s, "schema")
+                if !schema.is_empty() { add_item(mut gen, "\"responseJsonSchema\":$schema") }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn gemini_parts(m: Message) -> str {
+    let out = ""
+    for p in m.parts {
+        match p {
+            .Text { text } => if !text.is_empty() { add_item(mut out, "{\"text\":${quoted(text)}}") },
+            .Image { url } => match split_data_url(url) {
+                .Some(pair) => add_item(mut out, "{\"inlineData\":{\"mimeType\":${quoted(pair.0)},\"data\":${quoted(pair.1)}}}"),
+                .None => add_item(mut out, "{\"fileData\":{\"mimeType\":\"${image_type(url)}\",\"fileUri\":${quoted(url)}}}"),
+            },
+        }
+    }
+    for tc in m.calls {
+        add_item(mut out, "{\"functionCall\":{\"name\":${quoted(tc.name)},\"args\":${tool_args(tc.args)}}}")
+    }
+    out
+}
+
+priv fn image_type(url: str) -> str {
+    if url.ends_with(".png") { return "image/png" }
+    if url.ends_with(".webp") { return "image/webp" }
+    if url.ends_with(".gif") { return "image/gif" }
+    "image/jpeg"
+}
+
+/// `s` percent-encoded for use as one part of a URL path.
+pub fn path_segment(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            out.push_byte(c & 127)
+        } else {
+            out.push("%")
+            out.push(std.enc.hex_str_in([c], .Upper))
+        }
+    }
+    out
+}
+
+// Embeddings: clients send the OpenAI shape
+
+pub fn build_embeddings(t: Target, raw: Vec<u8>) -> UpstreamRequest fails { BadRequest } {
+    let doc = parsed(raw)?
+    let root = doc.root()
+    match t.kind {
+        .OpenAi => UpstreamRequest { path: "/embeddings", body: rewrite_object(root, [("model", quoted(t.model))], []) },
+        .Anthropic => fail BadRequest { message: "this provider has no embeddings" },
+        .Gemini => {
+            let inputs: Vec<str> = []
+            if root.get("input") is .Some(input) {
+                if input.as_str() is .Some(s) { inputs.push(s) }
+                let it = input.elems()
+                while it.next(input) is .Some(e) {
+                    let .Some(s) = e.as_str() else { fail BadRequest { message: "input must be a string or an array of strings" } }
+                    inputs.push(s)
+                }
+            }
+            if inputs.len() == 0 { fail BadRequest { message: "input must be a string or an array of strings" } }
+            let items = ""
+            for s in inputs {
+                add_item(mut items, "{\"model\":${quoted("models/${t.model}")},\"content\":{\"parts\":[{\"text\":${quoted(s)}}]}}")
+            }
+            UpstreamRequest { path: "/v1beta/models/${path_segment(t.model)}:batchEmbedContents", body: std.bytes.of_str("{\"requests\":[$items]}") }
+        },
+    }
+}

@@ -1,0 +1,222 @@
+/// The operator's side, under `/backstage/`: a small page, its API, and metrics.
+namespace blood_gateway
+
+/// What an operator asks for when making a key.
+pub struct KeyRequest {
+    pub name: str = "",
+    pub models: Option<Vec<str>> = .None,
+    pub limits: Limits = Limits {},
+    pub budget_usd: f64 = 0.0,
+    /// A date (`2027-01-31`) or an RFC 3339 time, or `""`.
+    pub expires: str = "",
+}
+
+/// Makes a key. The second value is its full text, which is not kept anywhere.
+pub fn make_key(q: KeyRequest) -> (ApiKey, str) needs { std.sys.Random, std.sys.Clock } fails { BadRequest } {
+    let bad: BadRequest = BadRequest { message: "" }
+    if q.name.trim().is_empty() || q.name.len() > 200 { fail BadRequest { message: "a key needs a name of 1 to 200 characters" } }
+    if !(q.budget_usd >= 0.0 && q.budget_usd < 1_000_000.0) { fail BadRequest { message: "the budget must be between 0 and 999999 dollars" } }
+    if q.budget_usd > 0.0 && nano_of_usd(q.budget_usd) == 0 { fail BadRequest { message: "the budget is too small" } }
+    let expires_ns: i64 = 0
+    if !q.expires.is_empty() {
+        let text = if q.expires.len() == 10 { "${q.expires}T00:00:00Z" } else { q.expires.clone() }
+        bad.message = "expires must be a date such as 2027-01-31"
+        expires_ns = try { std.time.parse_rfc3339(text)?.ns } catch { std.Malformed { .. } => fail bad }
+        if expires_ns <= std.sys.Clock.wall().ns { fail BadRequest { message: "that expiry has already passed" } }
+    }
+    let (full, id) = try { new_key_text()? } catch { _ => fail BadRequest { message: "the system gave no random numbers" } }
+    let (_, secret) = try { split_key(full)? } catch { Refusal { message, .. } => fail BadRequest { message } }
+    let key = ApiKey {
+        id, name: q.name.trim().clone(), hash: hash_secret(secret), models: q.models.clone(), limits: q.limits,
+        budget_nano: nano_of_usd(q.budget_usd), expires_ns, created: std.time.format_rfc3339(std.sys.Clock.wall()),
+    }
+    (key, full)
+}
+
+/// Reads the body of `POST /backstage/api/keys`.
+priv fn read_key_request(body: [u8], base: Limits) -> KeyRequest fails { ConfigError } {
+    let doc = try { std.json.Doc.parse_bytes(body)? } catch { std.json.Bad { .. } => fail ConfigError { message: "body is not valid JSON" } }
+    let root = doc.root()
+    check_fields(root, "key", ["name", "models", "rpm", "tpm", "concurrency", "max_body_bytes", "budget_usd", "expires"])?
+    let models: Option<Vec<str>> = .None
+    if root.get("models") is .Some(list) {
+        if !list.is_null() {
+            models = string_items(list)
+            if models.is_none() { fail ConfigError { message: "key.models must be a list of names" } }
+        }
+    }
+    KeyRequest {
+        name: text_at(root, "name", "key")?,
+        models,
+        limits: Limits {
+            rpm: number_at(root, "rpm", "key", base.rpm, 1_000_000_000)?,
+            tpm: number_at(root, "tpm", "key", base.tpm, 1_000_000_000)?,
+            concurrency: number_at(root, "concurrency", "key", base.concurrency, 1_000_000)?,
+            max_body_bytes: size_at(root, "max_body_bytes", "key", base.max_body_bytes)?,
+        },
+        budget_usd: price_at(root, "budget_usd", "key", 0.0)?,
+        expires: text_at(root, "expires", "key")?,
+    }
+}
+
+/// Whether this request may use the operator's side. Without an admin token that takes a server
+/// that only this machine can reach, and a request that no other web page could have sent.
+priv fn admin_refusal(gw: Gateway, r: Request) -> Option<(u16, str)> {
+    if !gw.options.admin_token.is_empty() {
+        let given = r.header("authorization")
+        let token = if given.starts_with("Bearer ") { given[7..given.len()].clone() } else { "" }
+        // Hashes have the same length, so the comparison tells nothing about the token's.
+        if std.crypto.ct_eq(hash_secret(token), hash_secret(gw.options.admin_token)) { return .None }
+        return .Some((401, "send the admin token as Authorization: Bearer"))
+    }
+    let own = gw.options.addr.text()
+    if !own.starts_with("127.") && !own.starts_with("[::1]") { return .Some((403, "the admin side is off: set GATEWAY_ADMIN_TOKEN to use it on a public address")) }
+    let host = ascii_lower(r.header("host"))
+    let colon = host.find(":") ?? host.len()
+    let name = if host.starts_with("[::1]") { "localhost" } else { host[0..colon].clone() }
+    if name != "localhost" && name != "127.0.0.1" { return .Some((403, "the admin side without a token answers only to localhost")) }
+    if r.header("x-requested-with") != "blood-gateway" { return .Some((403, "send the header X-Requested-With: blood-gateway")) }
+    .None
+}
+
+pub fn admin(gw: Gateway, mut conn: Conn, r: Request) needs { Io, std.sys.Fs } {
+    let path = r.path[10..r.path.len()].clone()
+    if path == "/" && (r.method == "GET" || r.method == "HEAD") {
+        let _ = conn.respond(200, [
+            ("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff"),
+            ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+        ], ADMIN_PAGE)
+        return
+    }
+    if admin_refusal(gw, r) is .Some(no) { return reply_json(mut conn, no.0, admin_error(no.1)) }
+    let body: Vec<u8> = match conn.read_body(r, 4_194_304) {
+        .Whole { body } => body,
+        .TooLarge => return reply_json(mut conn, 413, admin_error("the body is too large")),
+        .Broken => return,
+    }
+    if path == "/metrics" {
+        let _ = conn.respond(200, [("Content-Type", "text/plain; version=0.0.4")], metrics_text(gw))
+        return
+    }
+    let answer: (u16, str) = try { admin_api(gw, r, path, body)? } catch {
+        ConfigError { message } => (400, admin_error(message)),
+        BadRequest { message } => (400, admin_error(message)),
+        _ => (500, admin_error("the database could not be read or written")),
+    }
+    let _ = conn.respond(answer.0, [("Content-Type", "application/json"), ("Cache-Control", "no-store")], answer.1)
+}
+
+priv fn admin_error(message: str) -> str { "{\"error\":${quoted(message)}}" }
+
+priv fn admin_api(gw: Gateway, r: Request, path: str, body: [u8]) -> (u16, str) needs { Io, std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+    match "${r.method} $path" {
+        "GET /api/overview" => (200, overview(gw)?),
+        "GET /api/requests" => {
+            let limit = std.num.min(std.num.parse_u64(query_value(r.query, "limit")) ?? 100, 1000)
+            (200, gw.db.with { mut db => recent_requests(mut db, limit)? })
+        },
+        "GET /api/keys" => (200, keys_json(gw)),
+        "POST /api/keys" => {
+            let base = gw.snapshot.with { mut s => s.config.key_limits }
+            let (key, full) = make_key(read_key_request(body, base)?)?
+            gw.db.with { mut db => insert_key(mut db, key)? }
+            gw.reload()?
+            (201, "{\"id\":${quoted(key.id)},\"key\":${quoted(full)}}")
+        },
+        "GET /api/config" => {
+            let (revision, text): (str, str) = gw.db.with { mut db => (read_meta(mut db, "revision")?, read_meta(mut db, "config")?) }
+            (200, "{\"revision\":${quoted(revision)},\"text\":${quoted(text)}}")
+        },
+        "PUT /api/config" => {
+            let text = try { std.bytes.to_str(body)? } catch { std.Malformed { .. } => fail ConfigError { message: "the configuration is not UTF-8 text" } }
+            let _ = Config.parse(text, gw.options.env)?
+            let expected = r.header("if-match")
+            if expected.is_empty() { fail ConfigError { message: "send the revision you edited as If-Match" } }
+            let written: bool = gw.db.with { mut db => write_config(mut db, text, .Some(expected))? }
+            if !written { return (409, admin_error("someone changed the settings meanwhile; load them again")) }
+            gw.reload()?
+            (200, "{}")
+        },
+        _ => {
+            if r.method == "POST" && path.starts_with("/api/keys/") && path.ends_with("/revoke") && path.len() > 17 {
+                let id = path[10..path.len() - 7].clone()
+                let found: bool = gw.db.with { mut db => revoke_key(mut db, id)? }
+                if !found { return (404, admin_error("no key with that id")) }
+                gw.reload()?
+                return (200, "{}")
+            }
+            (404, admin_error("no such admin route"))
+        },
+    }
+}
+
+/// Puts the keys and configuration in the database into use.
+pub fn Gateway.reload(gw: Gateway) needs { std.sys.Fs } fails { ConfigError, bsqlite.Error } {
+    let (revision, text, keys): (str, str, Vec<ApiKey>) = gw.db.with { mut db => (read_meta(mut db, "revision")?, read_meta(mut db, "config")?, read_keys(mut db)?) }
+    let config = Config.parse(text, gw.options.env)?
+    gw.snapshot.with { mut s => s = Snapshot { config, keys, revision } }
+}
+
+priv fn keys_json(gw: Gateway) -> str {
+    let keys: Vec<ApiKey> = gw.snapshot.with { mut s => s.keys.clone() }
+    let out = "["
+    for i in 0..keys.len() {
+        let spent = gw.live.with { mut l => match l.meters.get_view_str(keys[i].id) { .Some(m) => m.spent, .None => 0 } }
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":${quoted(keys[i].id)},\"name\":${quoted(keys[i].name)},\"models\":")
+        out.push(match keys[i].models { .Some(list) => string_list(list), .None => "null" })
+        out.push(",\"rpm\":${keys[i].limits.rpm},\"tpm\":${keys[i].limits.tpm},\"concurrency\":${keys[i].limits.concurrency}")
+        out.push(",\"budget_nano\":${keys[i].budget_nano},\"spent_nano\":$spent,\"revoked\":${keys[i].revoked},\"created\":${quoted(keys[i].created)}")
+        out.push(",\"expires\":${if keys[i].expires_ns == 0 { "null" } else { quoted(std.time.format_rfc3339(std.time.Timestamp { ns: keys[i].expires_ns })) }}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn overview(gw: Gateway) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let month = month_of(std.sys.Clock.wall())
+    let now = std.sys.Clock.now()
+    let usage = gw.db.with { mut db => usage_by_model(mut db, month)? }
+    let providers = ""
+    gw.snapshot.with { mut s =>
+        for i in 0..s.config.providers.len() {
+            if i > 0 { providers.push(",") }
+            providers.push("{\"name\":${quoted(s.config.providers[i].name)},\"kind\":\"${s.config.providers[i].kind.text()}\",\"problem\":${quoted(s.config.providers[i].problem)}}")
+        }
+    }
+    let health = ""
+    let running: u64 = 0
+    gw.live.with { mut l =>
+        for m in l.meters.values_view() { running += m.running }
+        for id in l.health.keys() {
+            let h = l.health.lookup_str(id) ?? Health {}
+            if !health.is_empty() { health.push(",") }
+            health.push("{\"id\":${quoted(id)},\"requests\":${h.requests},\"errors\":${h.errors},\"paused_seconds\":${(h.until.saturating_sub(now) + 999_999_999) / 1_000_000_000},\"cause\":${quoted(h.cause)}}")
+        }
+    }
+    "{\"month\":\"$month\",\"running\":$running,\"usage\":$usage,\"providers\":[$providers],\"health\":[$health]}"
+}
+
+/// Counters in Prometheus' text format.
+priv fn metrics_text(gw: Gateway) -> str {
+    let queued = gw.rows.len()
+    let waiting = gw.conns.len()
+    gw.live.with { mut l =>
+        let names = l.counts.keys()
+        names.sort()
+        let out = ""
+        let family = ""
+        for name in names {
+            let next = name[0..name.find("{") ?? name.len()].clone()
+            if next != family { out.push("# TYPE $next counter\n"); family = next }
+            out.push("$name ${l.counts.lookup_str(name) ?? 0}\n")
+        }
+        let running: u64 = 0
+        for m in l.meters.values_view() { running += m.running }
+        out.push("# TYPE gateway_requests_running gauge\ngateway_requests_running $running\n")
+        out.push("# TYPE gateway_body_bytes_held gauge\ngateway_body_bytes_held ${l.body_bytes}\n")
+        out.push("# TYPE gateway_log_rows_queued gauge\ngateway_log_rows_queued $queued\n")
+        out.push("# TYPE gateway_connections_waiting gauge\ngateway_connections_waiting $waiting\n")
+        out
+    }
+}

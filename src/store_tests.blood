@@ -1,0 +1,64 @@
+namespace blood_gateway
+
+priv fn row(id: str, ts: str, cost_nano: u64) -> RequestRow {
+    RequestRow {
+        id: id.clone(), ts: ts.clone(), month: ts[0..7].clone(), key_id: "k1", route: "fast", provider: "p", status: 200,
+        usage: Usage { input: 5, output: 7 }, cost_nano,
+        failures: [AttemptRow { provider: "p", upstream: "m", class: "timeout", status: 504, message: "slow", ms: 9 }],
+    }
+}
+
+test "requests, spend and keys survive a round trip" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare_store(mut db)?
+        prepare_store(mut db)?
+        write_requests(mut db, [row("a", "2026-12-01T00:00:00Z", 40), row("b", "2026-12-02T00:00:00Z", 2)])?
+        write_requests(mut db, [row("c", "2027-01-01T00:00:00Z", 5)])?
+        assert read_spend(mut db, "2026-12")? == [("k1", 42)]
+        assert usage_by_model(mut db, "2026-12-02")? == "[{\"model\":\"fast\",\"provider\":\"p\",\"requests\":2,\"errors\":0,\"input_tokens\":10,\"output_tokens\":14,\"cost_nano\":7}]"
+        assert recent_requests(mut db, 1)?.starts_with("[{\"id\":\"c\",\"time\":\"2027-01-01T00:00:00Z\"")
+        prune_requests(mut db, "2027-01-01")?
+        assert cell_count(db.query("SELECT (SELECT COUNT(*) FROM requests) + (SELECT COUNT(*) FROM attempts)")?, 0, 0) == 2
+        // Deleting old log rows does not give a key its money back.
+        assert read_spend(mut db, "2026-12")? == [("k1", 42)]
+
+        insert_key(mut db, ApiKey { id: "k1", name: "it's", hash: "h", models: .Some(["a", "b\"c"]), budget_nano: 9, limits: Limits { rpm: 3 } })?
+        insert_key(mut db, ApiKey { id: "k2", name: "all", hash: "h2" })?
+        let keys = read_keys(mut db)?
+        assert keys.len() == 2 && keys[0].name == "it's" && keys[0].limits.rpm == 3 && keys[0].budget_nano == 9
+        assert keys[0].models == .Some(["a", "b\"c"])
+        assert keys[1].models == .None
+        assert revoke_key(mut db, "k1")? && !revoke_key(mut db, "nope")?
+        assert read_keys(mut db)?[0].revoked
+    }
+}
+
+test "a failed batch leaves nothing behind" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare_store(mut db)?
+        write_requests(mut db, [row("a", "2026-12-01T00:00:00Z", 40)])?
+        let failed = try { write_requests(mut db, [row("b", "2026-12-01T00:00:00Z", 1), row("a", "2026-12-01T00:00:00Z", 1)])?; false } catch { _ => true }
+        assert failed
+        assert read_spend(mut db, "2026-12")? == [("k1", 40)]
+    }
+}
+
+test "two editors cannot overwrite each other's configuration" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare_store(mut db)?
+        let seen = read_meta(mut db, "revision")?
+        assert write_config(mut db, "{\"a\":1}", .Some(seen.clone()))?
+        assert !write_config(mut db, "{\"b\":1}", .Some(seen.clone()))?
+        assert read_meta(mut db, "config")? == "{\"a\":1}"
+        assert read_meta(mut db, "revision")? != seen
+        assert !db.is_in_transaction()
+        assert write_config(mut db, "{\"c\":1}", .None)?
+        assert read_meta(mut db, "config")? == "{\"c\":1}"
+    }
+}

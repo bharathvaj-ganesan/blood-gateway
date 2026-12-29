@@ -1,0 +1,241 @@
+/// Writing answers for clients: complete replies and event streams, in either client format.
+namespace blood_gateway
+
+priv fn openai_finish_text(f: Finish) -> str {
+    match f { .Stop => "stop", .Length => "length", .ToolCalls => "tool_calls", .ContentFilter => "content_filter" }
+}
+
+priv fn anthropic_stop_text(f: Finish) -> str {
+    match f { .Stop => "end_turn", .Length => "max_tokens", .ToolCalls => "tool_use", .ContentFilter => "refusal" }
+}
+
+priv fn openai_usage(u: Usage) -> str {
+    let s = "{\"prompt_tokens\":${u.input},\"completion_tokens\":${u.output},\"total_tokens\":${u.input + u.output}"
+    if u.cached > 0 { s.push(",\"prompt_tokens_details\":{\"cached_tokens\":${u.cached}}") }
+    if u.reasoning > 0 { s.push(",\"completion_tokens_details\":{\"reasoning_tokens\":${u.reasoning}}") }
+    s.push("}")
+    s
+}
+
+priv fn anthropic_usage(u: Usage) -> str {
+    let fresh = u.input.saturating_sub(u.cached + u.cache_write)
+    let s = "{\"input_tokens\":$fresh,\"output_tokens\":${u.output}"
+    if u.cached > 0 { s.push(",\"cache_read_input_tokens\":${u.cached}") }
+    if u.cache_write > 0 { s.push(",\"cache_creation_input_tokens\":${u.cache_write}") }
+    s.push("}")
+    s
+}
+
+/// A complete answer for the client. `model` is the name the client used.
+pub fn encode_reply(format: Kind, r: Reply, model: str, id: str, created: i64, include_reasoning: bool) -> str {
+    if format is .Anthropic { return encode_message(r, model, id) }
+    let content = if r.text.is_empty() && r.calls.len() > 0 { "null" } else { quoted(r.text) }
+    let msg = "{\"role\":\"assistant\",\"content\":$content"
+    if include_reasoning && !r.reasoning.is_empty() { msg.push(",\"reasoning_content\":${quoted(r.reasoning)}") }
+    if r.calls.len() > 0 {
+        msg.push(",\"tool_calls\":[")
+        for i in 0..r.calls.len() {
+            if i > 0 { msg.push(",") }
+            msg.push("{\"id\":${quoted(r.calls[i].id)},\"type\":\"function\",\"function\":{\"name\":${quoted(r.calls[i].name)},\"arguments\":${quoted(r.calls[i].args)}}}")
+        }
+        msg.push("]")
+    }
+    msg.push("}")
+    "{\"id\":\"chatcmpl-$id\",\"object\":\"chat.completion\",\"created\":$created,\"model\":${quoted(model)},\"choices\":[{\"index\":0,\"message\":$msg,\"finish_reason\":\"${openai_finish_text(r.finish)}\"}],\"usage\":${openai_usage(r.usage)}}"
+}
+
+priv fn encode_message(r: Reply, model: str, id: str) -> str {
+    let content = ""
+    if !r.text.is_empty() { content.push("{\"type\":\"text\",\"text\":${quoted(r.text)}}") }
+    for tc in r.calls {
+        if !content.is_empty() { content.push(",") }
+        let input = if is_json_object(tc.args) { tc.args.clone() } else { "{}" }
+        content.push("{\"type\":\"tool_use\",\"id\":${quoted(tc.id)},\"name\":${quoted(tc.name)},\"input\":$input}")
+    }
+    "{\"id\":\"msg_$id\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(model)},\"content\":[$content],\"stop_reason\":\"${anthropic_stop_text(r.finish)}\",\"stop_sequence\":null,\"usage\":${anthropic_usage(r.usage)}}"
+}
+
+/// Replaces the value of the first `"model"` key in JSON text. Text inside JSON strings cannot match,
+/// because quotes there are escaped.
+pub fn with_model(data: str, model: str) -> str {
+    let key = "\"model\""
+    let from: u64 = 0
+    loop {
+        let at = data.find_from(key, from) ?? data.len()
+        if at >= data.len() { return data.clone() }
+        let i = skip_blank(data, at + key.len())
+        if i < data.len() && data.byte(i) == ':' {
+            let start = skip_blank(data, i + 1)
+            if start < data.len() && data.byte(start) == '"' {
+                let end = start + 1
+                while end < data.len() && data.byte(end) != '"' {
+                    if data.byte(end) == '\\' { end += 1 }
+                    end += 1
+                }
+                if end >= data.len() { return data.clone() }
+                return "${data[0..start]}${quoted(model)}${data[end + 1..data.len()]}"
+            }
+        }
+        from = at + key.len()
+    }
+}
+
+priv fn skip_blank(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') { i += 1 }
+    i
+}
+
+/// Appends one server-sent event. `data` with line breaks becomes several `data:` lines.
+pub fn push_sse(mut out: std.bytes.Bytes, name: str, data: str) {
+    if !name.is_empty() { out.push_str("event: $name\n") }
+    if data.contains("\n") {
+        for line in data.split("\n") { out.push_str("data: "); out.push_str(line); out.push_byte('\n') }
+    } else {
+        out.push_str("data: ")
+        out.push_str(data)
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+}
+
+/// Writes one answer to a client as a stream of events.
+pub struct Encoder {
+    format: Kind,
+    model: str,
+    id: str,
+    created: i64,
+    include_usage: bool,
+    include_reasoning: bool,
+    /// Estimated input tokens, for Anthropic's opening event.
+    input_tokens: u64,
+    started: bool = false,
+    raw: bool = false,
+    /// The open Anthropic content block, if any, and whether it holds text.
+    open_block: Option<u64> = .None,
+    open_is_text: bool = false,
+    next_block: u64 = 0,
+    /// Tool call index and its content block.
+    blocks: Vec<(u64, u64)> = [],
+    finish: Finish = .Stop,
+    usage: Usage = Usage {},
+}
+
+pub fn Encoder.new(r: ChatRequest, id: str, created: i64, input_tokens: u64) -> Encoder {
+    Encoder {
+        format: r.format, model: r.model.clone(), id: id.clone(), created, input_tokens,
+        include_usage: r.include_usage, include_reasoning: r.include_reasoning,
+    }
+}
+
+pub fn Encoder.write(mut e: Encoder, ev: Event, mut out: std.bytes.Bytes) {
+    if ev is .Raw { name, data } {
+        e.started = true
+        e.raw = true
+        // Anthropic names the model only in the opening event; OpenAI names it in every chunk.
+        let renamed = !(e.format is .Anthropic) || name == "message_start"
+        if renamed { push_sse(mut out, name, with_model(data, e.model)) } else { push_sse(mut out, name, data) }
+        return
+    }
+    if ev is .Failed { failure } {
+        let body = error_body(e.format, failure.status, failure.class.text(), failure.message, e.id)
+        push_sse(mut out, if e.format is .Anthropic { "error" } else { "" }, body)
+        return
+    }
+    if e.raw { return }
+    if e.format is .Anthropic { anthropic_write(mut e, ev, mut out) } else { openai_write(mut e, ev, mut out) }
+}
+
+/// Closes a stream that ended well.
+pub fn Encoder.close(mut e: Encoder, mut out: std.bytes.Bytes) {
+    if !(e.format is .Anthropic) { out.push_str("data: [DONE]\n\n"); return }
+    if e.raw { return }
+    anthropic_start(mut e, mut out)
+    anthropic_close_block(mut e, mut out)
+    push_sse(mut out, "message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${anthropic_stop_text(e.finish)}\",\"stop_sequence\":null},\"usage\":${anthropic_usage(e.usage)}}")
+    push_sse(mut out, "message_stop", "{\"type\":\"message_stop\"}")
+}
+
+priv fn openai_head(e: Encoder) -> str {
+    "{\"id\":\"chatcmpl-${e.id}\",\"object\":\"chat.completion.chunk\",\"created\":${e.created},\"model\":${quoted(e.model)},"
+}
+
+priv fn openai_chunk(e: Encoder, delta: str, finish: str, mut out: std.bytes.Bytes) {
+    push_sse(mut out, "", "${openai_head(e)}\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]}")
+}
+
+priv fn openai_write(mut e: Encoder, ev: Event, mut out: std.bytes.Bytes) {
+    if ev is .UsageSoFar { usage } {
+        if e.include_usage { push_sse(mut out, "", "${openai_head(e)}\"choices\":[],\"usage\":${openai_usage(usage)}}") }
+        return
+    }
+    if !e.started {
+        e.started = true
+        openai_chunk(e, "{\"role\":\"assistant\",\"content\":\"\"}", "null", mut out)
+    }
+    match ev {
+        .Text { text } => openai_chunk(e, "{\"content\":${quoted(text)}}", "null", mut out),
+        .Reasoning { text } => if e.include_reasoning { openai_chunk(e, "{\"reasoning_content\":${quoted(text)}}", "null", mut out) },
+        .ToolStart { index, id, name } => openai_chunk(e, "{\"tool_calls\":[{\"index\":$index,\"id\":${quoted(id)},\"type\":\"function\",\"function\":{\"name\":${quoted(name)},\"arguments\":\"\"}}]}", "null", mut out),
+        .ToolArgs { index, args } => openai_chunk(e, "{\"tool_calls\":[{\"index\":$index,\"function\":{\"arguments\":${quoted(args)}}}]}", "null", mut out),
+        .Finished { finish } => openai_chunk(e, "{}", "\"${openai_finish_text(finish)}\"", mut out),
+        .Raw { .. } | .UsageSoFar { .. } | .Failed { .. } => (),
+    }
+}
+
+priv fn anthropic_start(mut e: Encoder, mut out: std.bytes.Bytes) {
+    if e.started { return }
+    e.started = true
+    push_sse(mut out, "message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_${e.id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(e.model)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${e.input_tokens},\"output_tokens\":0}}}")
+}
+
+priv fn anthropic_open_block(mut e: Encoder, block: str, mut out: std.bytes.Bytes) -> u64 {
+    let index = e.next_block
+    e.next_block += 1
+    e.open_block = .Some(index)
+    push_sse(mut out, "content_block_start", "{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":$block}")
+    index
+}
+
+priv fn anthropic_close_block(mut e: Encoder, mut out: std.bytes.Bytes) {
+    if e.open_block is .Some(index) {
+        push_sse(mut out, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":$index}")
+    }
+    e.open_block = .None
+    e.open_is_text = false
+}
+
+priv fn anthropic_delta(index: u64, delta: str, mut out: std.bytes.Bytes) {
+    push_sse(mut out, "content_block_delta", "{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":$delta}")
+}
+
+priv fn anthropic_write(mut e: Encoder, ev: Event, mut out: std.bytes.Bytes) {
+    match ev {
+        .Finished { finish } => { e.finish = finish; return },
+        .UsageSoFar { usage } => { e.usage = usage; return },
+        .Reasoning { .. } | .Raw { .. } | .Failed { .. } => return,
+        .Text { .. } | .ToolStart { .. } | .ToolArgs { .. } => (),
+    }
+    anthropic_start(mut e, mut out)
+    match ev {
+        .Text { text } => {
+            if !e.open_is_text {
+                anthropic_close_block(mut e, mut out)
+                let _ = anthropic_open_block(mut e, "{\"type\":\"text\",\"text\":\"\"}", mut out)
+                e.open_is_text = true
+            }
+            anthropic_delta(e.open_block ?? 0, "{\"type\":\"text_delta\",\"text\":${quoted(text)}}", mut out)
+        },
+        .ToolStart { index, id, name } => {
+            anthropic_close_block(mut e, mut out)
+            let block = anthropic_open_block(mut e, "{\"type\":\"tool_use\",\"id\":${quoted(id)},\"name\":${quoted(name)},\"input\":{}}", mut out)
+            e.blocks.push((index, block))
+        },
+        .ToolArgs { index, args } => {
+            for i in 0..e.blocks.len() {
+                if e.blocks[i].0 == index { anthropic_delta(e.blocks[i].1, "{\"type\":\"input_json_delta\",\"partial_json\":${quoted(args)}}", mut out) }
+            }
+        },
+        _ => (),
+    }
+}

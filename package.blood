@@ -1,0 +1,18 @@
+/// A self-hosted gateway in front of LLM providers: one URL, your own keys, limits, budgets,
+/// retries and fallbacks. See README.md.
+Package {
+    name: "blood-gateway"
+    version: "0.1.0"
+    src: "src"
+    entry: "blood_gateway.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}

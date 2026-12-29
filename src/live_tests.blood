@@ -1,0 +1,167 @@
+namespace blood_gateway
+
+priv const S: u64 = 1_000_000_000
+
+priv fn key(limits: Limits, budget_nano: u64) -> ApiKey { ApiKey { id: "k", name: "test", hash: "", limits, budget_nano } }
+
+priv fn verdict(mut l: Live, k: ApiKey, tokens: u64, nano: u64, now: u64, month: str) -> str {
+    try { let _ = l.admit(k, tokens, nano, now, month)?; "ok" } catch { Refusal { message, .. } => message }
+}
+
+test "requests per minute may be spent at once and then refill one by one" {
+    let l = Live {}
+    let k = key(Limits { rpm: 2 }, 0)
+    let now = 1000 * S
+    assert verdict(mut l, k, 1, 0, now, "2026-12") == "ok"
+    assert verdict(mut l, k, 1, 0, now, "2026-12") == "ok"
+    assert verdict(mut l, k, 1, 0, now, "2026-12") == "requests per minute limit reached"
+    assert verdict(mut l, k, 1, 0, now + 30 * S, "2026-12") == "ok"
+    assert verdict(mut l, k, 1, 0, now + 30 * S, "2026-12") != "ok"
+}
+
+test "a request larger than the whole token allowance still gets its turn" {
+    let l = Live {}
+    let k = key(Limits { tpm: 100 }, 0)
+    assert verdict(mut l, k, 50_000, 0, 1000 * S, "2026-12") == "ok"
+    assert verdict(mut l, k, 1, 0, 1001 * S, "2026-12") == "ok"
+    assert verdict(mut l, k, 90, 0, 1001 * S, "2026-12") == "tokens per minute limit reached"
+}
+
+test "a token estimate is replaced by the real count" {
+    let l = Live {}
+    let k = key(Limits { tpm: 100 }, 0)
+    let t = l.admit(k, 100, 0, 1000 * S, "2026-12")?
+    l.settle(k, t, 10, 0)
+    assert verdict(mut l, k, 90, 0, 1000 * S, "2026-12") == "ok"
+    assert verdict(mut l, k, 2, 0, 1000 * S, "2026-12") != "ok"
+}
+
+test "a refused request holds nothing" {
+    let l = Live {}
+    let k = key(Limits { concurrency: 1 }, 0)
+    let t = l.admit(k, 1, 5, 1000 * S, "2026-12")?
+    assert verdict(mut l, k, 1, 5, 1000 * S, "2026-12") == "too many concurrent requests for this key"
+    l.settle(k, t, 1, 0)
+    assert verdict(mut l, k, 1, 5, 1000 * S, "2026-12") == "ok"
+}
+
+test "requests that run together cannot spend a budget many times over" {
+    let l = Live {}
+    let k = key(Limits {}, 100)
+    let a = l.admit(k, 1, 60, 1, "2026-12")?
+    let b = l.admit(k, 1, 60, 1, "2026-12")?
+    assert verdict(mut l, k, 1, 60, 1, "2026-12").starts_with("the rest of this key's monthly budget is held")
+    l.settle(k, a, 1, 10)
+    l.settle(k, b, 1, 20)
+    assert verdict(mut l, k, 1, 60, 1, "2026-12") == "ok"
+    l.settle(k, Ticket { nano: 60, admitted: true }, 1, 70)
+    assert verdict(mut l, k, 1, 60, 1, "2026-12") == "monthly budget $$0.0000001 used up; resets 2027-01-01"
+    assert verdict(mut l, k, 1, 60, 1, "2027-01") == "ok"
+}
+
+priv fn deployment(id: str, weight: u64) -> Deployment {
+    Deployment {
+        id: id.clone(), key_id: "p#1", provider: "p", secret: "", weight, target: Target { kind: .OpenAi, base_url: "", model: "m" },
+        allow_private: false, timeouts: Timeouts {}, price: .None, tools: true, vision: true, embedding: false,
+    }
+}
+
+priv fn failure(class: Class, retry_after_ms: u64) -> Failure { Failure { status: 500, class, message: "boom", retry_after_ms } }
+
+test "five failures in a row pause a deployment, longer each time" {
+    let l = Live {}
+    let d = deployment("a", 1)
+    for _ in 0..4 { l.failed(d, failure(.Unavailable, 0), 10 * S) }
+    assert l.paused_until(d) == 0
+    l.succeeded(d)
+    for _ in 0..5 { l.failed(d, failure(.Timeout, 0), 10 * S) }
+    assert l.paused_until(d) == 40 * S
+    l.failed(d, failure(.Unavailable, 0), 40 * S)
+    assert l.paused_until(d) == 100 * S
+    for _ in 0..9 { l.failed(d, failure(.BadRequest, 0), 100 * S) }
+    assert l.paused_until(d) == 100 * S
+}
+
+test "a rate limit pauses the provider key for every model on it" {
+    let l = Live {}
+    l.failed(deployment("a", 1), failure(.RateLimited, 7000), 10 * S)
+    assert l.paused_until(deployment("b", 1)) == 17 * S
+    l.failed(deployment("a", 1), failure(.RateLimited, 9_000_000), 10 * S)
+    assert l.paused_until(deployment("b", 1)) == 130 * S
+    let r = Route { name: "fast", targets: [deployment("a", 1)] }
+    let f = l.explain_pause(r, [true], 10 * S)
+    assert f.message == "fast (provider p) is paused after recent failures; it is tried again in 120s; last error from p: boom"
+}
+
+test "a refused key pauses its models, and a refused model only itself" {
+    let l = Live {}
+    let no = failure(.UpstreamAuth, 0)
+    no.status = 403
+    l.failed(deployment("a", 1), no, 10 * S)
+    assert l.paused_until(deployment("a", 1)) == 310 * S && l.paused_until(deployment("b", 1)) == 0
+    l.failed(deployment("p#1", 1), no, 10 * S)
+    assert l.paused_until(deployment("b", 1)) == 0
+    no.status = 401
+    l.failed(deployment("a", 1), no, 10 * S)
+    assert l.paused_until(deployment("b", 1)) == 310 * S
+}
+
+test "picking follows weights and leaves out what cannot be used" {
+    let l = Live {}
+    let targets: Vec<Deployment> = [deployment("a", 1), deployment("b", 3), deployment("c", 1)]
+    let usable: Vec<bool> = [true, true, false]
+    assert l.pick(targets, usable, [], 0, 0) == .Some(0)
+    assert l.pick(targets, usable, [], 0, 1) == .Some(1)
+    assert l.pick(targets, usable, [], 0, 3) == .Some(1)
+    assert l.pick(targets, usable, ["b"], 0, 3) == .Some(0)
+    assert l.pick(targets, usable, ["a", "b"], 0, 3) == .None
+}
+
+test "backoff stays under its limit and respects a short retry-after" {
+    assert backoff_ms(1, 200, 2000, 0, 200) == 200
+    assert backoff_ms(1, 200, 2000, 0, 201) == 0
+    assert backoff_ms(9, 200, 2000, 0, 2000) == 2000
+    assert backoff_ms(1, 200, 2000, 1500, 7) == 1500
+    assert backoff_ms(1, 200, 2000, 60_000, 7) == 7
+}
+
+priv const NOW: std.time.Timestamp = std.time.Timestamp { ns: 1_000 }
+
+priv fn key_verdict(keys: Vec<ApiKey>, full: str) -> str {
+    try { check_key(keys, full, NOW)?.id } catch { Refusal { message, .. } => message }
+}
+
+test "keys are checked" {
+    provide { std.sys.Host } {
+        let (full, id) = new_key_text()?
+        let (_, secret) = split_key(full)?
+        let good: Vec<ApiKey> = [ApiKey { id: id.clone(), name: "n", hash: hash_secret(secret) }]
+        assert key_verdict(good, full) == id
+        assert key_verdict([], full) == "invalid API key"
+        assert key_verdict(good, "${full[0..full.len() - 1]}!") == "invalid API key"
+        assert key_verdict(good, "").starts_with("missing API key")
+        assert key_verdict(good, "sk-abc").starts_with("malformed API key")
+        assert key_verdict(good, full[0..20]).contains("cut short")
+        let gone = good.clone()
+        gone[0].revoked = true
+        assert key_verdict(gone, full) == "API key revoked"
+        let old = good.clone()
+        old[0].expires_ns = 1_000
+        assert key_verdict(old, full) == "API key expired"
+    }
+}
+
+test "model lists accept names, whole providers and everything" {
+    let k = ApiKey { id: "k", name: "n", hash: "", models: .Some(["fast", "openai/*"]) }
+    assert k.allows(["fast"])
+    assert k.allows(["mini", "openai/gpt-mini"])
+    assert !k.allows(["anthropic/x"])
+    assert not_allowed(k, "x").message == "this key may not use x; it may use: fast, openai/*"
+    assert ApiKey { id: "k", name: "n", hash: "" }.allows(["anything"])
+}
+
+test "money is written so that small budgets stay visible" {
+    assert usd_text(12_500_000_000) == "$$12.50"
+    assert usd_text(1_000_000) == "$$0.001"
+    assert usd_text(0) == "$$0.00"
+}

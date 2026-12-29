@@ -1,0 +1,119 @@
+/// Gateway keys: what clients present, and what each may do.
+///
+/// A key reads `bgw_<id>_<secret>`. The id finds the record; the secret is shown once and only its
+/// SHA-256 is stored.
+namespace blood_gateway
+
+priv const KEY_PREFIX: str = "bgw_"
+priv const KEY_ID_LEN: u64 = 8
+priv const KEY_SECRET_LEN: u64 = 43
+priv const KEY_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+pub struct ApiKey {
+    pub id: str,
+    pub name: str,
+    /// SHA-256 of the secret, in hex.
+    pub hash: str,
+    /// The models it may use: names, `provider/*`, or `*`. `None` allows every model.
+    pub models: Option<Vec<str>> = .None,
+    pub limits: Limits = Limits {},
+    /// Billionths of a dollar per calendar month (UTC). 0 means no budget.
+    pub budget_nano: u64 = 0,
+    /// Nanoseconds since 1970, or 0 for a key that does not expire.
+    pub expires_ns: i64 = 0,
+    pub revoked: bool = false,
+    pub created: str = "",
+}
+
+/// A request turned away before any provider was asked.
+@derive(Eq, Show)
+pub struct Refusal {
+    pub status: u16,
+    pub kind: str,
+    pub message: str,
+    pub retry_after_ms: u64 = 0,
+    /// Trying again cannot help: a spent budget, a revoked key, a model the key may not use.
+    pub last_word: bool = false,
+}
+
+pub fn refuse(status: u16, kind: str, message: str) -> Refusal { Refusal { status, kind: kind.clone(), message: message.clone() } }
+
+priv fn refuse_key(message: str) -> Refusal {
+    Refusal { status: 401, kind: "authentication_error", message: message.clone(), last_word: true }
+}
+
+pub fn random_text(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = ""
+    for _ in 0..n { out.push_byte(KEY_ALPHABET.byte(std.rand.below(62)?) & 127) }
+    out
+}
+
+pub fn hash_secret(secret: str) -> str { std.enc.hex_str(std.crypto.sha256(secret)) }
+
+/// A new key's full text and its id.
+pub fn new_key_text() -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let id = random_text(KEY_ID_LEN)?
+    ("$KEY_PREFIX${id}_${random_text(KEY_SECRET_LEN)?}", id)
+}
+
+/// The id and secret of a full key.
+pub fn split_key(full: str) -> (str, str) fails { Refusal } {
+    if !full.starts_with(KEY_PREFIX) { fail refuse_key("malformed API key: expected a gateway key (bgw_...), not a provider key") }
+    let at = KEY_PREFIX.len() + KEY_ID_LEN
+    if full.len() != at + 1 + KEY_SECRET_LEN || full.byte(at) != '_' || !full.is_ascii() {
+        fail refuse_key("this gateway key looks cut short (wrong length): copy the whole bgw_... key")
+    }
+    (full[KEY_PREFIX.len()..at].clone(), full[at + 1..full.len()].clone())
+}
+
+/// Finds and checks the key a client presented.
+pub fn check_key(keys: Vec<ApiKey>, full: str, now: std.time.Timestamp) -> ApiKey fails { Refusal } {
+    if full.is_empty() { fail refuse_key("missing API key: send a gateway key (bgw_...) as the API key") }
+    let (id, secret) = split_key(full)?
+    let got = hash_secret(secret)
+    // An unknown id is compared too, so that timing does not tell which ids exist.
+    let want = hash_secret("")
+    let found: Option<u64> = .None
+    for i in 0..keys.len() { if keys[i].id == id { found = .Some(i); want = keys[i].hash.clone() } }
+    let same = std.crypto.ct_eq(got, want)
+    let .Some(i) = found else { fail refuse_key("invalid API key") }
+    if !same { fail refuse_key("invalid API key") }
+    if keys[i].revoked { fail refuse_key("API key revoked") }
+    if keys[i].expires_ns != 0 && now.ns >= keys[i].expires_ns { fail refuse_key("API key expired") }
+    keys[i].clone()
+}
+
+/// Whether the key may use a model known by any of `names`.
+pub fn ApiKey.allows(k: ApiKey, names: Vec<str>) -> bool {
+    let .Some(allowed) = k.models else { return true }
+    for a in allowed {
+        if a == "*" { return true }
+        for n in names {
+            if a == n { return true }
+            if a.ends_with("/*") && n.starts_with(a[0..a.len() - 1]) { return true }
+        }
+    }
+    false
+}
+
+pub fn not_allowed(k: ApiKey, what: str) -> Refusal {
+    let list = ""
+    if k.models is .Some(allowed) { list = std.text.join(allowed, ", ") }
+    Refusal {
+        status: 403, kind: "permission_error", last_word: true,
+        message: if list.is_empty() { "this key may not use $what; its model list is empty" } else { "this key may not use $what; it may use: $list" },
+    }
+}
+
+/// `$12.50`, or every digit below a cent so that a tiny budget does not read as $0.00.
+pub fn usd_text(nano: u64) -> str {
+    let whole = nano / 1_000_000_000
+    let part = "${nano % 1_000_000_000}"
+    while part.len() < 9 { part = "0$part" }
+    let keep: u64 = 2
+    if nano < 10_000_000 {
+        keep = 9
+        while keep > 2 && part.byte(keep - 1) == '0' { keep -= 1 }
+    }
+    "$$$whole.${part[0..keep]}"
+}

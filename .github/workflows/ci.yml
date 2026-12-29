@@ -1,0 +1,31 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Blood
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.25
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build
+      - run: ./blood_gateway config check config.example.json
+      - run: node tests/e2e.mjs ./blood_gateway
+      - run: node tests/fuzz.mjs ./blood_gateway 15 1
