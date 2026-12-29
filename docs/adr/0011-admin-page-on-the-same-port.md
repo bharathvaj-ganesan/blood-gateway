@@ -1,6 +1,6 @@
 # 0011. The admin page shares the port and has one token
 
-- Status: Accepted
+- Status: Accepted, but the token as a login is superseded by 0015
 - Date: 2026-12-29
 
 ## Problem

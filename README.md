@@ -22,12 +22,11 @@ blood pkg fetch
 blood build
 ```
 
-Make two secrets, once. The first signs you in to the panel, the second encrypts provider keys:
+Make a secret, once. It encrypts provider keys:
 
 ```sh
 mkdir -p ~/.config/blood-gateway
-(umask 077; set -C; echo "GATEWAY_ADMIN_TOKEN=$(openssl rand -hex 24)
-GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" > ~/.config/blood-gateway/env)
+(umask 077; set -C; echo "GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" > ~/.config/blood-gateway/env)
 ```
 
 Then start it:
@@ -36,10 +35,11 @@ Then start it:
 (set -a; . ~/.config/blood-gateway/env; ./blood_gateway serve)
 ```
 
-Open `http://127.0.0.1:8080/backstage/` and sign in with the `GATEWAY_ADMIN_TOKEN` from that file. Then, in the panel:
+Open `http://127.0.0.1:8080/backstage/` and sign up. The first account is an admin, and can only be made on the machine itself. After that, sign-up is closed. Then, in the panel:
 
 1. **Providers**: press "Add a key" next to OpenAI, Anthropic, Gemini or OpenRouter, or add another provider.
 2. **Keys**: create a gateway key, `bgw_...`. It is shown once.
+3. **Users**: add accounts for other people, if you share the gateway.
 
 Then point your tools at it, with the `bgw_...` key:
 
@@ -54,7 +54,18 @@ Models are named `provider/model`, such as `openai/gpt-4o-mini`. The admin panel
 
 The panel shows usage and every request, and changes keys, providers, models, routes and settings. Its Connect page has the steps for Claude Code, Codex, OpenCode, pi, Cline and others.
 
-Without `GATEWAY_ADMIN_TOKEN` there is no login page: the panel then opens only on this machine, to anyone who uses it, and can't add provider keys.
+### Who may do what
+
+| Role | In the panel |
+|---|---|
+| Admin | Sees and changes everything |
+| Member | Sees their own keys, and what those used and spent. Changes nothing but their password |
+
+An admin creates each key and chooses whose it is. Removing a person revokes their keys. If you forget the only admin's password, run `./blood_gateway users password NAME`.
+
+An admin adds other people on the Users page. To let them sign up themselves, start the gateway with `GATEWAY_SIGNUPS=on`. They become members, and have no key until an admin gives them one.
+
+On a server without a browser, make the first account with `./blood_gateway users create NAME --role admin`. Scripts can use the JSON API with `GATEWAY_ADMIN_TOKEN`; the panel doesn't need it.
 
 ## What it does
 
@@ -73,6 +84,7 @@ All of it is in the panel, and a change is in use at once:
 | Models | Names of your own, prices |
 | Routes | Several models behind one name, retries and fallbacks |
 | Keys | Who may use what, limits and budgets |
+| Users | Who may sign in, and their role |
 | Settings | Limits for new keys, how long the log is kept |
 
 To copy a setup to another machine, or keep it in Git, `./blood_gateway config export` and `config import` do the same with a file. It never contains keys. `./blood_gateway help` lists every command and environment variable.

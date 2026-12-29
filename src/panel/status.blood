@@ -24,9 +24,8 @@ priv fn status_page(gw: Gateway) -> Answer needs { std.sys.Clock } {
         table("Models and provider keys since the start", [("Model or provider key", ""), ("State", ""), ("Requests", "n"), ("Errors", "n")], rows)
     }
     let series = html.each(counts) { c => html"<tr><td class='mono'>${c.0}</td><td class='n'>${count_text(c.1)}</td></tr>" }
-    let open_side = if gw.options.admin_token.is_empty() { notice("warn", "This panel has no password, because GATEWAY_ADMIN_TOKEN is not set. Every program on this machine can use it. Set the token before you put a proxy or tunnel in front of the gateway.") } else { html.Html.empty() }
     shown("Status", "/status", html"""
-        ${heading("Status", "The gateway since it was started.", html.Html.empty())}$open_side
+        ${heading("Status", "The gateway since it was started.", html.Html.empty())}
         <div data-live><div class="card strip">${tile("Running now", count_text(running), "requests")}${tile("Connections", count_text(connected), "of ${count_text(gw.options.connections)} at most")}${tile("Waiting", count_text(waiting), "for a free worker")}${tile("Turned away", count_text(refused), "at the connection limit")}${tile("Log", count_text(queued), "rows to write, ${count_text(dropped)} lost")}${tile("Held", "${held / 1_048_576} MB", "of request bodies")}</div>
         <section class="block"><h2>Models and provider keys</h2>$list</section></div>
         <section class="block"><h2>This gateway</h2><div class="card pad"><dl><dt>Version</dt><dd>$VERSION</dd><dt>Address</dt><dd>${gw.options.addr.text()}</dd><dt>Database</dt><dd>${gw.options.db_path}</dd><dt>List prices</dt><dd>${if gw.options.catalog { "${count_text(prices)} models, from models.dev" } else { "${count_text(prices)} models, no longer fetched" }}</dd></dl></div></section>

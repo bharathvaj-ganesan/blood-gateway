@@ -23,6 +23,8 @@ pub struct ApiKey {
     pub expires_ns: i64 = 0,
     pub revoked: bool = false,
     pub created: str = "",
+    /// The id of the person who sees this key in the panel, or `""`.
+    pub owner: str = "",
 }
 
 /// A request turned away before any provider was asked.

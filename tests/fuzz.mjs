@@ -55,7 +55,7 @@ const mock = http.createServer((req, res) => {
 await new Promise(r => mock.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${mock.address().port}`, dir = mkdtempSync(join(tmpdir(), "blood-fuzz-"));
 const PORT = await new Promise(r => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
-const env = { PATH: process.env.PATH, GATEWAY_ADDR: `127.0.0.1:${PORT}`, GATEWAY_DB: join(dir, "f.db"), GATEWAY_PRICES: "off", K: "k" };
+const env = { PATH: process.env.PATH, GATEWAY_ADDR: `127.0.0.1:${PORT}`, GATEWAY_DB: join(dir, "f.db"), GATEWAY_PRICES: "off", K: "k", GATEWAY_ADMIN_TOKEN: "t" };
 // Many copies of each provider, so that pauses do not stop everything.
 const providers = [], names = [];
 for (let i = 0; i < 40; i++) for (const [n, kind, path] of [["oai", "openai_compatible", "/v1"], ["ant", "anthropic", ""], ["gem", "gemini", ""]]) { providers.push({ name: n + i, kind, base_url: base + path, keys: ["env:K"], allow_private: true }); names.push(n + i); }
@@ -65,13 +65,19 @@ const make = (...limits) => execFileSync(BIN, ["keys", "create", "f", ...limits]
 const KEY = make(), LIMITED = make("--budget", "900000", "--tpm", "900000000", "--concurrency", "20", "--models", "oai1/*,ant1/*,gem1/*");
 const server = spawn(BIN, ["serve"], { env, stdio: ["ignore", "ignore", "pipe"] });
 let log = ""; server.stderr.on("data", d => { log = (log + d).slice(-4000); });
-await new Promise(r => setTimeout(r, 500));
+let made;
+for (let i = 0; i < 40 && !made; i++) {
+  await new Promise(r => setTimeout(r, 250));
+  made = await fetch(`http://127.0.0.1:${PORT}/backstage/signup`, { method: "POST", redirect: "manual", headers: { "sec-fetch-site": "same-origin" }, body: "username=boss&password=boss+password" }).catch(() => undefined);
+}
+// Signed in, or every page would only lead to the login.
+const cookie = made.headers.get("set-cookie").split(";")[0];
 
 const agent = new http.Agent({ keepAlive: true, maxSockets: 32 });
 const statuses = {}; let recent = [], settling = false;
 const send = (method, path, body, headers = {}) => new Promise(done => {
   recent.push(`${method} ${path} ${String(body).slice(0, 300)}`); recent = recent.slice(-40);
-  const r = http.request({ port: PORT, host: "127.0.0.1", method, path, agent, headers: { authorization: "Bearer " + (rnd(8) ? KEY : LIMITED), "x-requested-with": "blood-gateway", ...headers } }, res => {
+  const r = http.request({ port: PORT, host: "127.0.0.1", method, path, agent, headers: { authorization: "Bearer " + (rnd(8) ? KEY : LIMITED), ...(path.startsWith("/backstage/") && !path.includes("logout") ? { cookie, ...(rnd(8) ? { authorization: "Bearer t" } : {}) } : {}), ...headers } }, res => {
     statuses[res.statusCode] = (statuses[res.statusCode] ?? 0) + 1;
     if (rnd(40) === 0 && !settling) { r.destroy(); return done(); }
     let got = ""; res.on("data", d => { got += d; }); res.on("end", () => done(got)); res.on("error", () => done()); res.on("close", () => done());
@@ -91,8 +97,8 @@ const one = () => {
     case 3: return send("POST", `/${pick(names)}/${pick(["v1/chat/completions", "v1/messages", "v1beta/models/m:streamGenerateContent?key=1&alt=sse", "v1beta/models/%3A%ff:x", "..", "%", "?&=", "v1beta/models/"])}`, text(damage(openai("m"))));
     case 4: return send(pick(["GET", "POST", "PUT", "HEAD"]), "/backstage/" + pick(["", "metrics", "api/keys", "api/overview", "api/requests?limit=-1", "api/requests?limit=99999999999999999999999", "api/keys/x/revoke", "api/keys//revoke"]), pick(["", text(damage({ name: "n", models: ["a"], rpm: 5, budget_usd: 1.5, expires: "2030-01-01" }))]));
     case 5: return send(pick(["GET", "HEAD", "DELETE"]), pick(["/v1/models", "/", "/health", "/v1", "//", "/v1/", "/" + pick(names), "/" + pick(names) + "/", "/backstage"]), "");
-    case 12: return send("GET", "/backstage/" + pick(["", "requests", "requests", "providers", "providers/edit", "models/edit", "routes/edit", "keys", "keys/edit", "connect", "status", "settings", "é"]) + "?" + query(["q", "range", "show", "by", "page", "key", "id", "name", "app", "model", "done"]), "");
-    case 13: return send("POST", "/backstage/" + pick(["providers/save", "providers/check", "providers/remove", "models/save", "models/remove", "routes/save", "routes/remove", "keys/save", "keys/revoke", "settings/limits", "settings/text", "login", "logout"]),
+    case 12: return send("GET", "/backstage/" + pick(["", "requests", "requests", "providers", "providers/edit", "models/edit", "routes/edit", "keys", "keys/edit", "connect", "status", "settings", "users", "users/edit", "account", "login", "é"]) + "?" + query(["q", "range", "show", "by", "page", "key", "id", "name", "app", "model", "done"]), "");
+    case 13: return send("POST", "/backstage/" + pick(["providers/save", "providers/check", "providers/remove", "models/save", "models/remove", "routes/save", "routes/remove", "keys/save", "keys/revoke", "settings/limits", "settings/text", "login", "logout", "account", "signup", "users/remove"]),
       query(["name", "id", "fresh", "kind", "base_url", "keys", "models", "rpm", "tpm", "concurrency", "budget", "expires", "provider", "input", "max_tokens", "targets", "fallback", "attempts", "days", "revision", "config", "token", "next"]) + (rnd(3) ? "" : "%&=%zz&&\u0000"), { "sec-fetch-site": pick(["same-origin", "same-origin", "same-origin", "cross-site"]) });
     case 6: case 7: case 8: return send("POST", "/v1/messages", text(damage(anthropic(model))));
     default: return send("POST", "/v1/chat/completions", text(damage(openai(model))));
@@ -107,7 +113,7 @@ if (ok) {
   let metrics, why;
   for (let i = 0; i < 20 && !metrics; i++) {
     await new Promise(r => setTimeout(r, 1500));
-    metrics = await fetch(`http://127.0.0.1:${PORT}/backstage/metrics`, { headers: { "x-requested-with": "blood-gateway", connection: "close" }, signal: AbortSignal.timeout(5000) }).then(r => r.text(), e => { why = e.cause ?? e; });
+    metrics = await fetch(`http://127.0.0.1:${PORT}/backstage/metrics`, { headers: { authorization: "Bearer t", connection: "close" }, signal: AbortSignal.timeout(5000) }).then(r => r.text(), e => { why = e.cause ?? e; });
   }
   if (why) console.log("reading the metrics failed at first:", String(why));
   for (const line of ["gateway_requests_running 0", "gateway_body_bytes_held 0", "gateway_log_rows_queued 0"]) if (!metrics?.includes(line + "\n")) { ok = false; console.log("expected", line, "\n", metrics?.split("\n").filter(l => l.includes(line.split(" ")[0]))); }

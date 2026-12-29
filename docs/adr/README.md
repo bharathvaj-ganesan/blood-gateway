@@ -14,10 +14,11 @@ Each file here records one decision: what the problem was, what was chosen, what
 | [0008](0008-provider-keys-stay-in-the-environment.md) | Provider keys stay in the environment | Superseded by 0014 |
 | [0009](0009-where-prices-come-from.md) | Price from the provider, then the configuration, then models.dev | Accepted |
 | [0010](0010-never-store-prompts-or-answers.md) | Never store prompts or answers | Accepted |
-| [0011](0011-admin-page-on-the-same-port.md) | The admin page shares the port and has one token | Accepted |
+| [0011](0011-admin-page-on-the-same-port.md) | The admin page shares the port and has one token | Accepted, login superseded by 0015 |
 | [0012](0012-a-panel-written-on-the-server.md) | The admin panel is written on the server, in Blood | Accepted |
 | [0013](0013-loops-wait-for-providers.md) | A few loops wait for providers, and workers do the rest | Accepted |
 | [0014](0014-an-admin-may-add-provider-keys-in-the-panel.md) | An admin may add provider keys in the panel | Accepted |
+| [0015](0015-people-sign-in-with-accounts.md) | People sign in with accounts, as members or admins | Accepted |
 
 0002 to 0011 were written on 2026-12-29 from the finished code. Their alternatives are the realistic other options, not notes from the time.
 

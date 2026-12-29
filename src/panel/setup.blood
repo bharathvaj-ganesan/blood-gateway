@@ -73,11 +73,9 @@ priv fn check_fresh(form: Form, taken: bool) fails { BadRequest } {
 
 // Providers
 
-/// Why provider keys cannot be added or removed in the panel, or `""`. Whoever gets this far with an
-/// admin token set has signed in with it. Without one, anybody on this machine may open the panel,
-/// and that is not enough for a key that spends money.
+/// Why provider keys cannot be added or removed in the panel, or `""`. That only an admin gets
+/// this far is [[member_may]]'s part.
 priv fn keys_closed(gw: Gateway) -> str {
-    if gw.options.admin_token.is_empty() { return "Only an admin can add keys. Start the gateway with GATEWAY_ADMIN_TOKEN and sign in with it." }
     if gw.options.secret_key.is_empty() { return "Start the gateway with GATEWAY_SECRET_KEY to add keys here. They are encrypted with it. Make one with: openssl rand -base64 32" }
     ""
 }
@@ -101,8 +99,7 @@ priv fn check_new_key(gw: Gateway, provider: str, plain: str) fails { BadRequest
 }
 
 priv fn remove_provider_key(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
-    // A key that can no longer be opened can still be removed, so only the token matters here.
-    if gw.options.admin_token.is_empty() { fail BadRequest { message: keys_closed(gw) } }
+    // A key that can no longer be opened can still be removed.
     let found: bool = gw.db.with { mut db => delete_provider_key(mut db, form.text("id"))? }
     if !found { fail BadRequest { message: "There is no such key." } }
     gw.reload()?
@@ -526,9 +523,8 @@ priv fn settings_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Fs } fa
 
 priv fn settings_form(gw: Gateway, revision: str, text: str, message: html.Html, status: u16) -> Answer {
     let c = gw.config()
-    let leave = if gw.options.admin_token.is_empty() { html.Html.empty() } else { html"<form method='post' action='/backstage/logout'><button>Sign out</button></form>" }
     let main = html"""
-        ${heading("Settings", "What holds for the whole gateway.", leave)}$message
+        ${heading("Settings", "What holds for the whole gateway.", html.Html.empty())}$message
         <form class="card" method="post" action="/backstage/settings/limits"><h2>Limits for new keys</h2><p>A key can have its own instead. Leave a limit empty for none.</p><div class="fields">
         ${number_field("Requests per minute", "rpm", c.key_limits.rpm, "")}${number_field("Tokens per minute", "tpm", c.key_limits.tpm, "")}${number_field("Requests at the same time", "concurrency", c.key_limits.concurrency, "")}</div>
         ${field("Days to keep the request log", "days", "${c.retention_days}", .Number, "0 keeps it for good. Spend is kept either way.", html.Attrs.new().set("min", "0").set("max", "3650"))}

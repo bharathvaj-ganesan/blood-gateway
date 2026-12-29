@@ -1,0 +1,46 @@
+namespace blood_gateway
+
+priv fn refused(name: str, plain: str) -> bool { try { let n = check_user_name(name)?; check_new_password(n, plain)?; false } catch { BadRequest { .. } => true } }
+
+test "a password opens only its own hash" {
+    provide { std.sys.Host } {
+        let sealed = seal_password("correct horse")?
+        assert sealed.starts_with("argon2id:19456:2:1:") && !sealed.contains("correct")
+        assert password_is(sealed, "correct horse") && !password_is(sealed, "correct horsf") && !password_is(sealed, "")
+        assert seal_password("correct horse")? != sealed
+        for broken in ["", "x", "argon2id:19456:2:1:salt", "argon2id:99999999:2:1:0123456789:ab", "argon2id:0:0:0:0123456789:ab", "plain:19456:2:1:0123456789:ab"] { assert !password_is(broken, "correct horse") }
+        assert !password_is(NOBODY, "correct horse")
+    }
+}
+
+test "names and passwords are checked" {
+    assert check_user_name(" Anna.B@Example ")? == "anna.b@example"
+    assert !refused("anna", "long enough")
+    assert refused("a", "long enough") && refused("anna b", "long enough") && refused("<b>", "long enough") && refused("ann\u{e9}", "long enough")
+    assert refused("anna", "too short") && refused("anna.smith", "Anna.Smith")
+}
+
+test "wrong tries make a name wait, and only that name" {
+    let d = Door {}
+    for i in 0..10u64 { assert d.begin("anna", i + 1) == ""; d.finish("anna", false) }
+    assert d.begin("anna", 20) != "" && d.checking == 0
+    assert d.begin("ben", 20) == ""
+    d.finish("ben", true)
+    // One try a minute from then on, until a right one.
+    assert d.begin("anna", 61_000_000_000) == ""
+    d.finish("anna", false)
+    assert d.begin("anna", 62_000_000_000) != ""
+    assert d.begin("anna", 122_000_000_000) == ""
+    d.finish("anna", true)
+    assert d.begin("anna", 122_000_000_001) == ""
+    // Strangers cannot keep every worker busy.
+    for name in ["b", "c", "e"] { assert d.begin(name, 122_000_000_002) == "" }
+    assert d.begin("f", 122_000_000_003) != ""
+}
+
+test "sign-up has a limit each hour" {
+    let d = Door {}
+    for i in 0..30u64 { assert d.begin_signup(i + 1) == ""; d.checking = 0 }
+    assert d.begin_signup(40) != "" && d.checking == 0
+    assert d.begin_signup(3_600_000_000_002) == ""
+}

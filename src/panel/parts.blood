@@ -11,22 +11,31 @@ pub const PANEL: str = "/backstage"
 pub fn sections() -> Vec<(str, str)> {
     [
         ("/", "Overview"), ("/requests", "Requests"), ("/providers", "Providers"), ("/models", "Models"), ("/routes", "Routes"),
-        ("/keys", "Keys"), ("/connect", "Connect"), ("/status", "Status"), ("/settings", "Settings"),
+        ("/keys", "Keys"), ("/users", "Users"), ("/connect", "Connect"), ("/status", "Status"), ("/settings", "Settings"),
     ]
 }
 
-priv fn page_top(here: str) -> html.Html {
+/// What a member may open and send. Everything else is for admins, also what is added later.
+pub fn member_may(path: str, get: bool) -> bool {
+    if get { path == "/" || path == "/requests" || path == "/keys" || path == "/connect" || path == "/account" } else { path == "/account" }
+}
+
+priv fn page_top(here: str, who: Viewer) -> html.Html {
     let menu = if here.is_empty() { html.Html.empty() } else {
-        let links = html.each(sections()) { s => html"<a href='${link(s.0, [])}' ${html.attr_if("aria-current", "page", s.0 == here)}>${s.1}</a>" }
+        let mine = [s.clone() for s in sections() if who.is_admin() || member_may(s.0, true)]
+        let links = html.each(mine) { s => html"<a href='${link(s.0, [])}' ${html.attr_if("aria-current", "page", s.0 == here)}>${s.1}</a>" }
         html"<nav aria-label='Sections'>$links</nav>"
     }
-    html"<header><a class='brand' href='/backstage/'><img src='/backstage/logo.svg' alt='' width='26' height='26'><span>Blood gateway</span></a>$menu</header>"
+    let me = if here.is_empty() || who.id.is_empty() { html.Html.empty() } else {
+        html"<div class='me'><a href='/backstage/account' title='Your account' ${html.attr_if("aria-current", "page", here == "/account")}>${who.name}</a><form method='post' action='/backstage/logout'><button>Sign out</button></form></div>"
+    }
+    html"<header><a class='brand' href='/backstage/'><img src='/backstage/logo.svg' alt='' width='26' height='26'><span>Blood gateway</span></a>$menu$me</header>"
 }
 
 /// The whole document. `here` is the section it belongs to, `""` for a page without the menu,
 /// or [[LOGIN]] for the login page, which stands alone.
-pub fn document(title: str, here: str, main: html.Html) -> str {
-    let top = if here == LOGIN { html.Html.empty() } else { page_top(here) }
+pub fn document(title: str, here: str, main: html.Html, who: Viewer) -> str {
+    let top = if here == LOGIN { html.Html.empty() } else { page_top(here, who) }
     let page = html"""
         <!DOCTYPE html>
         <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -62,6 +71,7 @@ pub fn done_notice(word: str) -> html.Html {
     notice("good", match word {
         "saved" => "Saved and in use.",
         "removed" => "Removed.",
+        "password" => "Your password is changed.",
         "revoked" => "Key revoked. It stopped working at once.",
         _ => "",
     })
@@ -216,6 +226,9 @@ pub fn time_tag(ts: str, now: std.time.Timestamp) -> html.Html { html"<time date
 pub struct Form { pub raw: str = "" }
 
 pub fn Form.text(f: Form, name: str) -> str { query_value(f.raw, name).trim() }
+
+/// A password as it was typed, with any spaces around it.
+pub fn Form.secret(f: Form, name: str) -> str { query_value(f.raw, name) }
 
 pub fn Form.is_on(f: Form, name: str) -> bool { !f.text(name).is_empty() }
 

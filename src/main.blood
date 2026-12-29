@@ -12,8 +12,14 @@ priv const HELP: str = r#"blood-gateway: one API in front of OpenAI, Anthropic, 
       --rpm N  --tpm N   requests and tokens per minute
       --concurrency N    requests at the same time
       --expires DATE     such as 2027-01-31
+      --user NAME        whose key it is; they see it in the panel
   blood-gateway keys list
   blood-gateway keys revoke ID
+  blood-gateway users create NAME [--role admin|member]
+                                           make an account for the panel, with a new password
+  blood-gateway users list
+  blood-gateway users password NAME        give someone a new password
+  blood-gateway users remove NAME          remove an account and revoke its keys
   blood-gateway config export              print the configuration
   blood-gateway config import FILE         check FILE and use it
   blood-gateway config check FILE          only check FILE
@@ -21,7 +27,10 @@ priv const HELP: str = r#"blood-gateway: one API in front of OpenAI, Anthropic, 
 Environment:
   GATEWAY_ADDR         address to listen on (default 127.0.0.1:8080)
   GATEWAY_DB           database file (default blood-gateway.db)
-  GATEWAY_ADMIN_TOKEN  protects /backstage/; needed unless listening on this machine only
+  GATEWAY_ADMIN_TOKEN  opens /backstage/api/ and /backstage/metrics to scripts; the panel
+                       does not use it
+  GATEWAY_SIGNUPS      "on" lets people make their own account, as members (default "off":
+                       only the first person signs up, and becomes the admin)
   GATEWAY_SECRET_KEY   encrypts provider keys added in the panel, at least 32 characters
   GATEWAY_CONNECTIONS  client connections open at the same time (default 4000,
                        or fewer when this process may not open enough files)
@@ -65,6 +74,7 @@ priv fn command(args: Vec<str>)
             let db = open_store(path)?
             defer bsqlite.Database.close(move db)
             let (key, full) = make_key(q)?
+            if !q.user.is_empty() { key.owner = find_user(mut db, q.user)?.id }
             insert_key(mut db, key)?
             std.sys.Stdio.eprintln("made key ${quoted(key.name)}; it is not shown again:")
             std.sys.Stdio.write_out("$full\n")?
@@ -84,6 +94,44 @@ priv fn command(args: Vec<str>)
             defer bsqlite.Database.close(move db)
             if !revoke_key(mut db, arg(args, 2))? { fail complain("no key with the id ${quoted(arg(args, 2))}; see: blood-gateway keys list") }
             std.sys.Stdio.eprintln("revoked; a running gateway notices within about a second")
+        },
+        "users create" => {
+            let role: UserRole = match "${arg(args, 3)} ${arg(args, 4)}".trim() {
+                "" | "--role member" => .Member,
+                "--role admin" => .Admin,
+                other => fail complain("unknown option ${quoted(other)}; write --role admin or --role member"),
+            }
+            let plain = random_text(20) ?? fail complain("the system gave no random numbers")
+            let u = make_user(arg(args, 2), role, plain)?
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            let wrong = insert_user(mut db, u)?
+            if !wrong.is_empty() { fail complain(wrong) }
+            std.sys.Stdio.eprintln("made the account ${quoted(u.name)}, ${if role is .Admin { "an admin" } else { "a member" }}; its password is not shown again:")
+            std.sys.Stdio.write_out("$plain\n")?
+        },
+        "users list" => {
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            for u in read_users(mut db)? { std.sys.Stdio.write_out("${u.role.text()}  ${u.name}\n")? }
+        },
+        "users password" => {
+            let plain = random_text(20) ?? fail complain("the system gave no random numbers")
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            let u = find_user(mut db, arg(args, 2))?
+            u.password = seal_password(plain)?
+            let wrong = update_user(mut db, u)?
+            if !wrong.is_empty() { fail complain(wrong) }
+            std.sys.Stdio.eprintln("new password for ${quoted(u.name)}, who is signed out everywhere; it is not shown again:")
+            std.sys.Stdio.write_out("$plain\n")?
+        },
+        "users remove" => {
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            let wrong = delete_user(mut db, find_user(mut db, arg(args, 2))?.id)?
+            if !wrong.is_empty() { fail complain(wrong) }
+            std.sys.Stdio.eprintln("removed, and its keys are revoked; a running gateway notices within about a second")
         },
         "config export" => {
             let db = open_store(path)?
@@ -108,6 +156,11 @@ priv fn command(args: Vec<str>)
         "" => std.sys.Stdio.write_out(HELP)?,
         other => fail complain("unknown command ${quoted(other)}; see: blood-gateway help"),
     }
+}
+
+priv fn find_user(mut db: bsqlite.Database, name: str) -> User needs { std.sys.Fs } fails { Complaint, bsqlite.Error } {
+    for u in read_users(mut db)? { if u.name == ascii_lower(name) { return u.clone() } }
+    fail complain("no account with the name ${quoted(name)}; see: blood-gateway users list")
 }
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Complaint } {
@@ -143,6 +196,7 @@ priv fn read_flags(args: Vec<str>) -> KeyRequest fails { Complaint } {
             "--tpm" => q.limits.tpm = whole(flag, value)?,
             "--concurrency" => q.limits.concurrency = whole(flag, value)?,
             "--expires" => q.expires = value,
+            "--user" => q.user = value,
             _ => fail complain("unknown option $flag; see: blood-gateway help"),
         }
         i += 2
@@ -179,6 +233,11 @@ priv fn run_server(env: Vec<(str, str)>, path: str)
     let workers = if asked.is_empty() { 64 } else { whole("GATEWAY_WORKERS", asked)? }
     if workers < 4 || workers > 240 { fail complain("GATEWAY_WORKERS must be from 4 to 240") }
 
+    let signups = match env_value(env, "GATEWAY_SIGNUPS") {
+        "on" => true,
+        "" | "off" => false,
+        other => fail complain("GATEWAY_SIGNUPS must be on or off, not ${quoted(other)}"),
+    }
     let secret_key = env_value(env, "GATEWAY_SECRET_KEY")
     if !secret_key.is_empty() && secret_key.len() < MIN_SECRET_KEY { fail complain("GATEWAY_SECRET_KEY must have at least $MIN_SECRET_KEY characters; make one with: openssl rand -base64 32") }
 
@@ -205,7 +264,7 @@ priv fn run_server(env: Vec<(str, str)>, path: str)
     std.sys.Stdio.eprintln(if ready.len() > 0 { "providers: ${std.text.join(ready, ", ")}" } else { "no provider has a key yet; add one in the panel, or set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY" })
     if snapshot.keys.len() == 0 { std.sys.Stdio.eprintln("no client keys yet; make one with: blood-gateway keys create NAME") }
     let options = Options {
-        addr, db_path: path.clone(), admin_token: env_value(env, "GATEWAY_ADMIN_TOKEN"), secret_key, env: env.clone(), workers, connections,
+        addr, db_path: path.clone(), admin_token: env_value(env, "GATEWAY_ADMIN_TOKEN"), signups, secret_key, env: env.clone(), workers, connections,
         catalog: env_value(env, "GATEWAY_PRICES") != "off",
     }
     let gw = Gateway.new(move options, move snapshot, move live, move prices, move db)
@@ -218,7 +277,7 @@ priv fn load_state(mut db: bsqlite.Database, env: Vec<(str, str)>) -> (Snapshot,
     needs { std.sys.Fs, std.sys.Clock } fails { ConfigError, bsqlite.Error } {
     let config = Config.parse(read_meta(mut db, "config")?, env)?
     config.add_stored(read_provider_keys(mut db)?, env_value(env, "GATEWAY_SECRET_KEY"))
-    let snapshot = Snapshot { config, keys: read_keys(mut db)?, revision: read_meta(mut db, "revision")? }
+    let snapshot = Snapshot { config, keys: read_keys(mut db)?, users: read_users(mut db)?, revision: read_meta(mut db, "revision")? }
     let live = Live { month: month_of(std.sys.Clock.wall()) }
     for s in read_spend(mut db, live.month)? { let _ = live.meters.put(s.0.clone(), Meter { spent: s.1 }) }
     let stored = read_meta(mut db, "prices")?

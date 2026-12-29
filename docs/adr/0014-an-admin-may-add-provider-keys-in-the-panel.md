@@ -1,6 +1,6 @@
 # 0014. An admin may add provider keys in the panel
 
-- Status: Accepted
+- Status: Accepted, but how an admin signs in is superseded by 0015
 - Date: 2026-12-29
 
 ## Problem

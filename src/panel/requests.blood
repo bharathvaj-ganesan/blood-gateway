@@ -15,22 +15,25 @@ priv fn status_pill(q: RequestRow) -> html.Html {
     if q.status < 400 { pill("bad", "${q.status} cut short") } else { pill("bad", "${q.status}") }
 }
 
-priv fn requests_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn requests_page(gw: Gateway, r: Request, who: Viewer) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let now = std.sys.Clock.wall()
     let w = Window.of(query_value(r.query, "range"), now)
     let q = query_value(r.query, "q").trim()
     let key = query_value(r.query, "key")
     let open = query_value(r.query, "id")
     let page: u64 = std.num.min(std.num.parse_u64(query_value(r.query, "page")) ?? 0, 100_000)
-    let keys = gw.all_keys()
+    let keys = gw.keys_for(who)
     let f = LogFilter {}
     f.since(w.start)
+    f.only_for(who, keys)
     if !key.is_empty() { f.add("key_id = ?", [bsqlite.OwnedVal.text(key)]) }
     let wrong = ""
     try { f.search(q, keys)? } catch { BadRequest { message } => { wrong = message; f.add("0 = 1", []) } }
     let (totals, rows, detail): (LogTotals, Vec<RequestRow>, Option<RequestRow>) = gw.db.with { mut db =>
         (log_totals(mut db, f)?, log_rows(mut db, f, ROWS_PER_PAGE, page * ROWS_PER_PAGE)?, if open.is_empty() { .None } else { read_request(mut db, open)? })
     }
+    // An id says nothing about whose request it is, so a member gets only what their keys made.
+    if detail is .Some(x) && !who.is_admin() { if keys.find_index({ k => k.id == x.key_id }).is_none() { detail = .None } }
 
     let key_options: Vec<(str, str)> = [("", "All keys")]
     for i in 0..keys.len() { key_options.push((keys[i].id.clone(), keys[i].name.clone())) }
@@ -49,7 +52,7 @@ priv fn requests_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Clock, 
         .None => if open.is_empty() { html.Html.empty() } else { html"<aside class='card detail'><p>This request is no longer in the log.</p></aside>" },
     }
     shown("Requests", "/requests", html"""
-        ${heading("Requests", "Every call, newest first. Prompts and answers are never stored.", html.Html.empty())}
+        ${heading("Requests", if who.is_admin() { "Every call, newest first. Prompts and answers are never stored." } else { "Calls made with your keys, newest first. Prompts and answers are never stored." }, html.Html.empty())}
         <form class="filters" method="get" action="/backstage/requests" data-auto role="search">
         <input type="search" name="q" value="$q" placeholder="Search: sonnet  status:error  in&gt;30000  -provider:openai" aria-label="Search requests">
         ${select("key", "Key", key_options, key)}${select("range", "Time", [("1h", "Last hour"), ("24h", "Last 24 hours"), ("7d", "Last 7 days"), ("30d", "Last 30 days"), ("all", "All that is kept")], w.name)}<button>Search</button></form>

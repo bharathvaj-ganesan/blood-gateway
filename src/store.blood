@@ -59,7 +59,7 @@ pub fn cell_int(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
 
 pub fn cell_count(rows: bsqlite.RowSet, r: u64, c: u64) -> u64 { std.num.max(cell_int(rows, r, c), 0).to_u64() }
 
-priv const SCHEMA: str = "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL, models TEXT, rpm INTEGER NOT NULL, tpm INTEGER NOT NULL, concurrency INTEGER NOT NULL, max_body_bytes INTEGER NOT NULL, budget_nano INTEGER NOT NULL, expires_ns INTEGER NOT NULL, revoked INTEGER NOT NULL, created TEXT NOT NULL); CREATE TABLE IF NOT EXISTS spend (key_id TEXT NOT NULL, month TEXT NOT NULL, nano INTEGER NOT NULL, PRIMARY KEY (key_id, month)); CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, ts TEXT NOT NULL, key_id TEXT NOT NULL, app TEXT NOT NULL, mode TEXT NOT NULL, path TEXT NOT NULL, route TEXT NOT NULL, provider TEXT NOT NULL, upstream TEXT NOT NULL, status INTEGER NOT NULL, stream INTEGER NOT NULL, error_type TEXT NOT NULL, error_message TEXT NOT NULL, attempts INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, estimated INTEGER NOT NULL, cost_nano INTEGER NOT NULL, price_source TEXT NOT NULL, first_byte_ms INTEGER NOT NULL, total_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts); CREATE TABLE IF NOT EXISTS attempts (request_id TEXT NOT NULL, ts TEXT NOT NULL, n INTEGER NOT NULL, provider TEXT NOT NULL, upstream TEXT NOT NULL, class TEXT NOT NULL, status INTEGER NOT NULL, message TEXT NOT NULL, ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS attempts_ts ON attempts (ts); CREATE TABLE IF NOT EXISTS provider_keys (id TEXT PRIMARY KEY, provider TEXT NOT NULL, sealed TEXT NOT NULL, hint TEXT NOT NULL, created TEXT NOT NULL); INSERT OR IGNORE INTO meta (name, value) VALUES ('revision', '1');"
+priv const SCHEMA: str = "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL, models TEXT, rpm INTEGER NOT NULL, tpm INTEGER NOT NULL, concurrency INTEGER NOT NULL, max_body_bytes INTEGER NOT NULL, budget_nano INTEGER NOT NULL, expires_ns INTEGER NOT NULL, revoked INTEGER NOT NULL, created TEXT NOT NULL); CREATE TABLE IF NOT EXISTS spend (key_id TEXT NOT NULL, month TEXT NOT NULL, nano INTEGER NOT NULL, PRIMARY KEY (key_id, month)); CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, ts TEXT NOT NULL, key_id TEXT NOT NULL, app TEXT NOT NULL, mode TEXT NOT NULL, path TEXT NOT NULL, route TEXT NOT NULL, provider TEXT NOT NULL, upstream TEXT NOT NULL, status INTEGER NOT NULL, stream INTEGER NOT NULL, error_type TEXT NOT NULL, error_message TEXT NOT NULL, attempts INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, estimated INTEGER NOT NULL, cost_nano INTEGER NOT NULL, price_source TEXT NOT NULL, first_byte_ms INTEGER NOT NULL, total_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts); CREATE TABLE IF NOT EXISTS attempts (request_id TEXT NOT NULL, ts TEXT NOT NULL, n INTEGER NOT NULL, provider TEXT NOT NULL, upstream TEXT NOT NULL, class TEXT NOT NULL, status INTEGER NOT NULL, message TEXT NOT NULL, ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS attempts_ts ON attempts (ts); CREATE TABLE IF NOT EXISTS provider_keys (id TEXT PRIMARY KEY, provider TEXT NOT NULL, sealed TEXT NOT NULL, hint TEXT NOT NULL, created TEXT NOT NULL); CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL, password TEXT NOT NULL, created TEXT NOT NULL); CREATE TABLE IF NOT EXISTS key_owners (key_id TEXT PRIMARY KEY, user_id TEXT NOT NULL); INSERT OR IGNORE INTO meta (name, value) VALUES ('revision', '1');"
 
 /// Opens the database at `path`, making it on first use.
 pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -105,12 +105,81 @@ priv fn models_text(models: Option<Vec<str>>) -> bsqlite.OwnedVal {
     match models { .Some(list) => t(string_list(list)), .None => .Null }
 }
 
+/// Whose key it is. That has a table of its own, so that databases from before accounts fit.
+priv fn write_owner(mut db: bsqlite.Database, k: ApiKey) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM key_owners WHERE key_id = ?1", [t(k.id)])?
+    if !k.owner.is_empty() { let _ = db.exec_params("INSERT INTO key_owners VALUES (?1, ?2)", [t(k.id), t(k.owner)])? }
+}
+
+pub fn read_users(mut db: bsqlite.Database) -> Vec<User> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id, name, role, password, created FROM users ORDER BY name")?
+    // A role that cannot be read is the one that may do less.
+    [User { id: cell_text(rows, r, 0), name: cell_text(rows, r, 1), role: role_of(cell_text(rows, r, 2)) ?? .Member, password: cell_text(rows, r, 3), created: cell_text(rows, r, 4) } for r in 0..rows.len()]
+}
+
+priv fn count_of(mut db: bsqlite.Database, sql: str, value: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    cell_count(db.query_params(sql, [t(value)])?, 0, 0)
+}
+
+/// Adds an account, and returns why not or `""`. There is always an admin, from the first one on.
+pub fn insert_user(mut db: bsqlite.Database, u: User) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        if count_of(mut tx, "SELECT COUNT(*) FROM users WHERE name = ?1", u.name)? > 0 { "There is already an account with that name." }
+        else if u.role is .Member && count_of(mut tx, "SELECT COUNT(*) FROM users WHERE role = ?1", "admin")? == 0 { "The first account must be an admin." }
+        else {
+            let _ = tx.exec_params("INSERT INTO users VALUES (?1, ?2, ?3, ?4, ?5)", [t(u.id), t(u.name), t(u.role.text()), t(u.password), t(u.created)])?
+            bump_revision(mut tx)?
+            ""
+        }
+    }?
+}
+
+/// Adds the first account of all. Returns whether there was none before.
+pub fn insert_first_user(mut db: bsqlite.Database, u: User) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let free = count_of(mut tx, "SELECT COUNT(*) FROM users WHERE id <> ?1", "")? == 0
+        if free {
+            let _ = tx.exec_params("INSERT INTO users VALUES (?1, ?2, ?3, ?4, ?5)", [t(u.id), t(u.name), t(u.role.text()), t(u.password), t(u.created)])?
+            bump_revision(mut tx)?
+        }
+        free
+    }?
+}
+
+/// Changes a role and a password, and returns why not or `""`.
+pub fn update_user(mut db: bsqlite.Database, u: User) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        if u.role is .Member && count_of(mut tx, "SELECT COUNT(*) FROM users WHERE role = 'admin' AND id <> ?1", u.id)? == 0 { "This is the only admin. Make somebody else an admin first." }
+        else {
+            let changed = tx.exec_params("UPDATE users SET role = ?2, password = ?3 WHERE id = ?1", [t(u.id), t(u.role.text()), t(u.password)])?
+            bump_revision(mut tx)?
+            if changed > 0 { "" } else { "There is no such account." }
+        }
+    }?
+}
+
+/// Removes an account and revokes its keys. Returns why not or `""`.
+pub fn delete_user(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        if count_of(mut tx, "SELECT COUNT(*) FROM users WHERE id = ?1", id)? == 0 { "There is no such account." }
+        else if count_of(mut tx, "SELECT COUNT(*) FROM users WHERE role = 'admin' AND id <> ?1", id)? == 0 { "This is the only admin. Make somebody else an admin first." }
+        else {
+            let _ = tx.exec_params("UPDATE keys SET revoked = 1 WHERE id IN (SELECT key_id FROM key_owners WHERE user_id = ?1)", [t(id)])?
+            let _ = tx.exec_params("DELETE FROM key_owners WHERE user_id = ?1", [t(id)])?
+            let _ = tx.exec_params("DELETE FROM users WHERE id = ?1", [t(id)])?
+            bump_revision(mut tx)?
+            ""
+        }
+    }?
+}
+
 pub fn insert_key(mut db: bsqlite.Database, k: ApiKey) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
         let _ = tx.exec_params("INSERT INTO keys VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", [
             t(k.id), t(k.name), t(k.hash), models_text(k.models), n(k.limits.rpm), n(k.limits.tpm), n(k.limits.concurrency),
             n(k.limits.max_body_bytes), n(k.budget_nano), .Int(k.expires_ns), flag(k.revoked), t(k.created),
         ])?
+        write_owner(mut tx, k)?
         bump_revision(mut tx)?
     }?
 }
@@ -155,6 +224,9 @@ pub fn read_provider_keys(mut db: bsqlite.Database) -> Vec<StoredKey> needs { st
 
 pub fn read_keys(mut db: bsqlite.Database) -> Vec<ApiKey> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query("SELECT id, name, hash, models, rpm, tpm, concurrency, max_body_bytes, budget_nano, expires_ns, revoked, created FROM keys ORDER BY created, id")?
+    let owners = db.query("SELECT key_id, user_id FROM key_owners")?
+    let owner_of: Map<str, str> = Map.new()
+    for r in 0..owners.len() { let _ = owner_of.put(cell_text(owners, r, 0), cell_text(owners, r, 1)) }
     let out: Vec<ApiKey> = []
     for r in 0..rows.len() {
         let models = cell_text(rows, r, 3)
@@ -168,6 +240,7 @@ pub fn read_keys(mut db: bsqlite.Database) -> Vec<ApiKey> needs { std.sys.Fs } f
             },
             budget_nano: cell_count(rows, r, 8), expires_ns: cell_int(rows, r, 9),
             revoked: cell_int(rows, r, 10) != 0, created: cell_text(rows, r, 11),
+            owner: owner_of.lookup_str(cell_text(rows, r, 0)) ?? "",
         })
     }
     out
@@ -362,6 +435,7 @@ pub fn update_key(mut db: bsqlite.Database, k: ApiKey) -> bool needs { std.sys.F
             t(k.id), t(k.name), models_text(k.models), n(k.limits.rpm), n(k.limits.tpm), n(k.limits.concurrency),
             n(k.limits.max_body_bytes), n(k.budget_nano), .Int(k.expires_ns),
         ])?
+        if changed > 0 { write_owner(mut tx, k)? }
         bump_revision(mut tx)?
         changed > 0
     }?

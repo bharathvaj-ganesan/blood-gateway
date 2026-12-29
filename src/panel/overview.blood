@@ -116,12 +116,26 @@ pub fn key_name(keys: Vec<ApiKey>, id: str) -> str {
     id.clone()
 }
 
+/// The keys someone may know about: all of them, or their own.
+pub fn Gateway.keys_for(gw: Gateway, who: Viewer) -> Vec<ApiKey> {
+    if who.is_admin() { return gw.all_keys() }
+    [k.clone() for k in gw.all_keys() if !who.id.is_empty() && k.owner == who.id]
+}
+
+/// Leaves out what a member may not see: every request that was not made with a key of theirs.
+pub fn LogFilter.only_for(mut f: LogFilter, who: Viewer, own: Vec<ApiKey>) {
+    if who.is_admin() { return }
+    if own.is_empty() { f.add("0 = 1", []); return }
+    let marks = [ "?" for _ in own ]
+    f.add("key_id IN (${std.text.join(marks, ", ")})", [bsqlite.OwnedVal.text(k.id) for k in own])
+}
+
 pub fn Gateway.all_keys(gw: Gateway) -> Vec<ApiKey> { gw.snapshot.with { mut s => s.keys.clone() } }
 
 /// The same page with another choice of time, number or grouping.
 priv fn sum_link(range: str, metric: str, by: str) -> html.Url { link("/", [("range", range.clone()), ("show", metric.clone()), ("by", by.clone())]) }
 
-priv fn overview_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn overview_page(gw: Gateway, r: Request, who: Viewer) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let w = Window.of(query_value(r.query, "range"), std.sys.Clock.wall())
     if w.name == "all" || w.name == "1h" { w = Window.of("24h", std.sys.Clock.wall()) }
     let metric = query_value(r.query, "show")
@@ -129,10 +143,11 @@ priv fn overview_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Clock, 
     let by = query_value(r.query, "by")
     let (group, column): (GroupBy, str) = match by { "provider" => (.Provider, "Provider"), "key" => (.Key, "Key"), "app" => (.App, "App"), _ => (.Model, "Model") }
     if group is .Model { by = "model" }
+    let keys = gw.keys_for(who)
     let f = LogFilter {}
     f.since(w.start)
+    f.only_for(who, keys)
     let (totals, over_time, groups): (LogTotals, Vec<LogGroup>, Vec<LogGroup>) = gw.db.with { mut db => (log_totals(mut db, f)?, log_groups(mut db, f, w.by)?, log_groups(mut db, f, group)?) }
-    let keys = gw.all_keys()
 
     let ranges: Vec<(str, html.Url, bool)> = []
     for o in [("24h", "24 hours"), ("7d", "7 days"), ("30d", "30 days")] { ranges.push((o.1.clone(), sum_link(o.0, metric, by), o.0 == w.name)) }
@@ -158,12 +173,14 @@ priv fn overview_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Clock, 
         table("Requests by ${ascii_lower(column)}", [(column.clone(), ""), ("Requests", "n"), ("Errors", "n"), ("Input tokens", "n"), ("Output tokens", "n"), ("Cost", "n"), ("First byte", "n")], rows)
     }
     shown("Overview", "/", html"""
-        ${heading("Overview", "What went through the gateway. Hours and days are in UTC.", choices("Time", ranges))}
-        ${setup_steps(gw, totals.requests > 0)}
+        ${heading("Overview", if who.is_admin() { "What went through the gateway. Hours and days are in UTC." } else { "What went through your keys. Hours and days are in UTC." }, choices("Time", ranges))}
+        ${if who.is_admin() { setup_steps(gw, totals.requests > 0) } else if keys.is_empty() { notice("", NO_KEY) } else { html.Html.empty() }}
         <div data-live><div class="tiles">$tiles</div>${chart(w, over_time, metric)}
         <div class="block"><div class="heading"><h2>By ${ascii_lower(column)}</h2>${choices("Group by", kinds)}</div>$list</div></div>
         """)
 }
+
+pub const NO_KEY: str = "You have no key yet. Ask an admin for one."
 
 /// The way from a fresh start to a first request. It goes away once everything is done.
 priv fn setup_steps(gw: Gateway, used: bool) -> html.Html {

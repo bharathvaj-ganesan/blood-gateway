@@ -9,6 +9,8 @@ pub struct KeyRequest {
     pub budget_usd: f64 = 0.0,
     /// A date (`2027-01-31`) or an RFC 3339 time, or `""`.
     pub expires: str = "",
+    /// The name of its owner, as the command line takes it.
+    pub user: str = "",
 }
 
 /// Checks what someone asked for, and returns when the key expires: nanoseconds since 1970, or 0.
@@ -75,19 +77,21 @@ priv fn admin_refusal(gw: Gateway, r: Request) -> Option<(u16, str)> {
         if std.crypto.ct_eq(hash_secret(token), hash_secret(gw.options.admin_token)) { return .None }
         return .Some((401, "send the admin token as Authorization: Bearer"))
     }
+    // Otherwise this would be a way around the panel's login.
+    if gw.has_users() { return .Some((403, "this gateway has accounts, so its API needs GATEWAY_ADMIN_TOKEN")) }
     if open_side_refusal(gw, r) is .Some(why) { return .Some((403, why)) }
     if r.header("x-requested-with") != "blood-gateway" { return .Some((403, "send the header X-Requested-With: blood-gateway")) }
     .None
 }
 
-/// Why the operator's side is closed to this request while there is no admin token.
+/// Why something that asks for no secret is closed to this request: only this machine may use it.
 pub fn open_side_refusal(gw: Gateway, r: Request) -> Option<str> {
     let own = gw.options.addr.text()
-    if !own.starts_with("127.") && !own.starts_with("[::1]") { return .Some("the admin side is off: set GATEWAY_ADMIN_TOKEN to use it on a public address") }
+    if !own.starts_with("127.") && !own.starts_with("[::1]") { return .Some("the API is off: set GATEWAY_ADMIN_TOKEN to use it on a public address") }
     let host = ascii_lower(r.header("host"))
     let colon = host.find(":") ?? host.len()
     let name = if host.starts_with("[::1]") { "localhost" } else { host[0..colon].clone() }
-    if name != "localhost" && name != "127.0.0.1" { return .Some("the admin side without a token answers only to localhost") }
+    if name != "localhost" && name != "127.0.0.1" { return .Some("the API without a token answers only to localhost") }
     .None
 }
 
@@ -158,12 +162,12 @@ priv fn admin_api(gw: Gateway, r: Request, path: str, body: [u8]) -> (u16, str) 
 
 /// Puts the keys and configuration in the database into use.
 pub fn Gateway.reload(gw: Gateway) needs { std.sys.Fs } fails { ConfigError, bsqlite.Error } {
-    let (revision, text, keys, stored): (str, str, Vec<ApiKey>, Vec<StoredKey>) = gw.db.with { mut db =>
-        (read_meta(mut db, "revision")?, read_meta(mut db, "config")?, read_keys(mut db)?, read_provider_keys(mut db)?)
+    let (revision, text, keys, stored, users): (str, str, Vec<ApiKey>, Vec<StoredKey>, Vec<User>) = gw.db.with { mut db =>
+        (read_meta(mut db, "revision")?, read_meta(mut db, "config")?, read_keys(mut db)?, read_provider_keys(mut db)?, read_users(mut db)?)
     }
     let config = Config.parse(text, gw.options.env)?
     config.add_stored(stored, gw.options.secret_key)
-    gw.snapshot.with { mut s => s = Snapshot { config, keys, revision } }
+    gw.snapshot.with { mut s => s = Snapshot { config, keys, users, revision } }
 }
 
 priv fn keys_json(gw: Gateway) -> str {

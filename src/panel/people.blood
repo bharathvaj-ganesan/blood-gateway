@@ -1,0 +1,148 @@
+/// Accounts: signing in, one's own password, and the page where an admin manages everybody.
+namespace blood_gateway
+
+pub const SIGNUP: str = "/signup"
+
+priv fn secret_field(label: str, name: str, fill: str, hint: str, needed: bool) -> html.Html {
+    html"""
+        <label class="field" for="$name"><span>$label</span></label>
+        <div class="secret"><input id="$name" name="$name" type="password" autocomplete="$fill" spellcheck="false" autocapitalize="none" maxlength="1000" ${html.flag("required", needed)}><button type="button" data-reveal="$name" aria-pressed="false">Show</button>${hint_text(hint)}</div>
+        """
+}
+
+priv fn user_name_field(value: str) -> html.Html {
+    field("User name", "username", value, .Text, "", html.Attrs.new().set("autocomplete", "username").set("autocapitalize", "none").set("spellcheck", "false").set("maxlength", "60").flag("required"))
+}
+
+priv fn password_hint() -> str { "At least $MIN_PASSWORD characters." }
+
+priv fn front(title: str, about: str, main: html.Html) -> html.Html {
+    html"<div class='sign-in'><img src='/backstage/logo.svg' alt='' width='52' height='52'><h1>$title</h1><p>$about</p>$main</div>"
+}
+
+/// The form for a new account. The first is an admin, and all others are members.
+priv fn signup_page(gw: Gateway, name: str, wrong: str) -> html.Html {
+    let first = !gw.has_users()
+    let about = if first { "Make the first account. It is an admin." } else { "You will be a member. An admin gives you keys." }
+    let back = if first { html.Html.empty() } else { html"<p class='other'>Have an account? <a href='${link(LOGIN, [])}'>Sign in</a></p>" }
+    front(if first { "Set up Blood gateway" } else { "Sign up for Blood gateway" }, about, html"""
+        <form class="card" method="post" action="/backstage/signup">${notice("bad", wrong)}
+        ${user_name_field(name)}${secret_field("Password", "password", "new-password", password_hint(), true)}
+        <button class="strong">Create account</button></form>$back
+        """)
+}
+
+/// The page for someone who is not signed in: the login, or the form for the very first account.
+priv fn front_page(gw: Gateway, next: str, name: str, wrong: str, said: str) -> html.Html {
+    if !gw.has_users() { return signup_page(gw, name, wrong) }
+    let join = if gw.options.signups { html"<p class='other'>New here? <a href='${link(SIGNUP, [])}'>Create an account</a></p>" } else { html.Html.empty() }
+    front("Sign in to Blood gateway", "See your keys and what they spend.", html"""
+        <form class="card" method="post" action="/backstage/login">${notice("bad", wrong)}${notice("good", said)}${hidden("next", next)}
+        ${user_name_field(name)}${secret_field("Password", "password", "current-password", "", true)}
+        <button class="strong">Sign in</button></form>$join
+        <details class="fold"><summary>Forgot your password?</summary><p>An admin can give you a new one on the Users page. An admin who is locked out can run <code>blood_gateway users password NAME</code> on the machine of the gateway.</p></details>
+        """)
+}
+
+priv fn role_pill(r: UserRole) -> html.Html { if r is .Admin { html"<span class='tag'>admin</span>" } else { html"<span class='tag'>member</span>" } }
+
+priv fn users_page(gw: Gateway, r: Request, who: Viewer) -> Answer needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let users = gw.all_users()
+    let keys = gw.all_keys()
+    let rows = html.each(users) { u =>
+        let active: u64 = 0
+        for k in keys { if k.owner == u.id && !k.revoked { active += 1 } }
+        let what = if active == 0 { "${u.name} can no longer sign in." } else { "${u.name} can no longer sign in, and their ${if active == 1 { "key stops" } else { "$active keys stop" }} working for good." }
+        // Nobody takes away their own way in by mistake.
+        let remove = if u.id == who.id { html.Html.empty() } else { careful_button("Remove", what, link("/users/remove", []), hidden("id", u.id)) }
+        html"<tr><td>${u.name}${if u.id == who.id { html"<small>you</small>" } else { html.Html.empty() }}</td><td>${role_pill(u.role)}</td><td class='n'>${count_text(active)}</td><td class='dim'>${time_tag(u.created, now)}</td><td><div class='row-actions'><a class='button' href='${link("/users/edit", [("id", u.id.clone())])}'>Edit</a>$remove</div></td></tr>"
+    }
+    let door = if gw.options.signups { "People can sign up themselves, as members. Without GATEWAY_SIGNUPS=on, only you can add them." } else { "Nobody can sign up themselves. To allow it, start the gateway with GATEWAY_SIGNUPS=on." }
+    let add = button_link("Add a user", link("/users/edit", []))
+    let list = table("Users", [("User name", ""), ("Role", ""), ("Active keys", "n"), ("Added", ""), ("", "")], rows)
+    shown("Users", "/users", html"""
+        ${heading("Users", "Admins see and change everything. Members see their own keys, and the requests made with them.", add)}
+        ${done_notice(query_value(r.query, "done"))}$list<p class="after">$door</p>
+        """)
+}
+
+priv struct UserForm { id: str = "", name: str = "", role: str = "member" }
+
+priv fn edit_user_page(gw: Gateway, r: Request) -> Answer fails { BadRequest } {
+    let id = query_value(r.query, "id")
+    if id.is_empty() { return user_form_page(gw, UserForm {}, "") }
+    let u = gw.user_by_id(id) ?? fail BadRequest { message: "There is no such account." }
+    user_form_page(gw, UserForm { id, name: u.name.clone(), role: u.role.text() }, "")
+}
+
+priv fn user_form_page(gw: Gateway, f: UserForm, wrong: str) -> Answer {
+    let fresh = f.id.is_empty()
+    let title = if fresh { "Add a user" } else { "Edit ${f.name}" }
+    let name = if fresh { user_name_field(f.name) } else { field("User name", "username", f.name, .Text, "", html.Attrs.new().flag("readonly")) }
+    let roles: Vec<(str, str)> = [("member", "Member: their own keys and requests"), ("admin", "Admin: everything")]
+    let main = html"""
+        ${heading(title, "They sign in with a user name and a password.", html.Html.empty())}${notice("bad", wrong)}
+        <form class="card" method="post" action="/backstage/users/save">${hidden("id", f.id)}$name
+        <label class="field"><span>Role</span>${select("role", "Role", roles, f.role)}</label>
+        ${secret_field(if fresh { "Password" } else { "New password" }, "password", "new-password", if fresh { "${password_hint()} Give it to them. They can change it after signing in." } else { "Leave it empty to keep the one they have. A new one signs them out everywhere." }, fresh)}
+        <div class="actions"><button class="strong">${if fresh { "Add user" } else { "Save" }}</button><a class="button" href="/backstage/users">Cancel</a></div></form>
+        """
+    .Page { status: if wrong.is_empty() { 200 } else { 400 }, title, here: "/users", main }
+}
+
+priv fn save_user(gw: Gateway, form: Form, who: Viewer) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { ConfigError, bsqlite.Error } {
+    let typed = UserForm { id: form.text("id"), name: form.text("username"), role: form.text("role") }
+    let changed: User = try {
+        let role = role_of(typed.role) ?? fail BadRequest { message: "Choose a role." }
+        let plain = form.secret("password")
+        if typed.id.is_empty() { make_user(typed.name, role, plain)? } else {
+            let u = gw.user_by_id(typed.id) ?? fail BadRequest { message: "There is no such account." }
+            typed.name = u.name.clone()
+            u.role = role
+            if !plain.is_empty() { check_new_password(u.name, plain)?; u.password = seal_password(plain)? }
+            u
+        }
+    } catch { BadRequest { message } => return user_form_page(gw, typed, message) }
+    let wrong: str = gw.db.with { mut db => if typed.id.is_empty() { insert_user(mut db, changed)? } else { update_user(mut db, changed)? } }
+    if !wrong.is_empty() { return user_form_page(gw, typed, wrong) }
+    if changed.id == who.id { gw.keep_session(who.session, changed.password) }
+    gw.reload()?
+    .Go { to: link("/users", [("done", "saved")]) }
+}
+
+priv fn remove_user(gw: Gateway, form: Form, who: Viewer) -> Answer needs { std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+    let id = form.text("id")
+    if id == who.id && !id.is_empty() { fail BadRequest { message: "You cannot remove your own account." } }
+    let wrong: str = gw.db.with { mut db => delete_user(mut db, id)? }
+    if !wrong.is_empty() { fail BadRequest { message: wrong } }
+    gw.reload()?
+    .Go { to: link("/users", [("done", "removed")]) }
+}
+
+priv fn account_page(who: Viewer, done: str, wrong: str, status: u16) -> Answer {
+    let main = html"""
+        ${heading("Your account", if who.is_admin() { "You are ${who.name}, an admin." } else { "You are ${who.name}, a member." }, html.Html.empty())}${done_notice(done)}${notice("bad", wrong)}
+        <form class="card" method="post" action="/backstage/account"><h2>Change your password</h2><div class="block"></div>
+        <input name="username" value="${who.name}" autocomplete="username" hidden>
+        ${secret_field("Current password", "current", "current-password", "", true)}
+        ${secret_field("New password", "password", "new-password", "${password_hint()} Your other browsers are signed out.", true)}
+        <div class="actions"><button class="strong">Change password</button></div></form>
+        """
+    .Page { status, title: "Your account", here: "/account", main }
+}
+
+priv fn change_password(gw: Gateway, form: Form, who: Viewer) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { ConfigError, BadRequest, bsqlite.Error } {
+    let u = gw.user_by_id(who.id) ?? return account_page(who, "", "", 404)
+    if gw.refuse_password(u.name, .Some(u.clone()), form.secret("current")) is .Some(no) {
+        return account_page(who, "", if no.0 == 429 { no.1.clone() } else { "That is not your current password." }, if no.0 == 429 { 429 } else { 400 })
+    }
+    let plain = form.secret("password")
+    let sealed = try { check_new_password(u.name, plain)?; seal_password(plain)? } catch { BadRequest { message } => return account_page(who, "", message, 400) }
+    u.password = sealed.clone()
+    let wrong: str = gw.db.with { mut db => update_user(mut db, u)? }
+    if !wrong.is_empty() { return account_page(who, "", wrong, 400) }
+    gw.keep_session(who.session, sealed)
+    gw.reload()?
+    .Go { to: link("/account", [("done", "password")]) }
+}

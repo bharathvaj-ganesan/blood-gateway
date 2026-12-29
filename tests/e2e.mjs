@@ -94,7 +94,7 @@ const MOCK = `http://127.0.0.1:${mock.address().port}`;
 const freePort = () => new Promise(r => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 const PORT = await freePort();
 const URL_ = `http://127.0.0.1:${PORT}`;
-const env = { PATH: process.env.PATH, GATEWAY_ADDR: `127.0.0.1:${PORT}`, GATEWAY_DB: join(dir, "test.db"), GATEWAY_PRICES: "off", MOCK_KEY: "sk-mock", GATEWAY_WORKERS: "4" };
+const env = { PATH: process.env.PATH, GATEWAY_ADDR: `127.0.0.1:${PORT}`, GATEWAY_DB: join(dir, "test.db"), GATEWAY_PRICES: "off", MOCK_KEY: "sk-mock", GATEWAY_WORKERS: "4", GATEWAY_ADMIN_TOKEN: "open sesame" };
 const cli = (...args) => execFileSync(BIN, args, { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
 const provider = (name, kind, base, more = {}) => ({ name, kind, base_url: MOCK + base, keys: ["env:MOCK_KEY"], allow_private: true, ...more });
@@ -132,16 +132,40 @@ const start = async () => {
 };
 const post = (path, body, key = KEY, headers = {}) => fetch(URL_ + path, { method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
 const ask = (model, more = {}) => ({ model, messages: [{ role: "user", content: "hi" }], ...more });
-const admin = (method, path, body, headers = {}) => fetch(URL_ + "/backstage/api/" + path, { method, headers: { "x-requested-with": "blood-gateway", ...headers }, body });
-const panel = path => fetch(URL_ + "/backstage/" + path);
+const TOKEN = { authorization: "Bearer open sesame" };
+let COOKIE = "";
+const admin = (method, path, body, headers = {}) => fetch(URL_ + "/backstage/api/" + path, { method, headers: { ...TOKEN, ...headers }, body });
+const panel = path => fetch(URL_ + "/backstage/" + path, { headers: { cookie: COOKIE } });
 // Attributes stand in either kind of quotes.
 const plain = async r => (await r.text()).replaceAll("'", '"');
-const submit = (path, form, headers = { "sec-fetch-site": "same-origin" }) => fetch(URL_ + "/backstage/" + path, { method: "POST", redirect: "manual", headers, body: new URLSearchParams(form) });
+const submit = (path, form, headers = { "sec-fetch-site": "same-origin" }) => fetch(URL_ + "/backstage/" + path, { method: "POST", redirect: "manual", headers: { cookie: COOKIE, ...headers }, body: new URLSearchParams(form) });
+// A server of its own, where people have accounts. `signIn` knows that each password is "<name> password".
+const withAccounts = async (db, more, run, first = true) => {
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}/backstage/`;
+  const own = { ...env, GATEWAY_ADDR: `127.0.0.1:${port}`, GATEWAY_DB: join(dir, db), GATEWAY_ADMIN_TOKEN: "open sesame", GATEWAY_WORKERS: "8", ...more };
+  const other = spawn(BIN, ["serve"], { env: own, stdio: "ignore" });
+  const ended = new Promise(r => other.on("exit", r));
+  const send = (path, form, headers = {}) => fetch(base + path, { method: "POST", redirect: "manual", headers: { "sec-fetch-site": "same-origin", ...headers }, body: new URLSearchParams(form) });
+  const get = (path, headers = {}) => fetch(base + path, { redirect: "manual", headers });
+  const api = (method, path, body) => fetch(base + "api/" + path, { method, headers: { authorization: "Bearer open sesame" }, body });
+  const signIn = async (username, password = username + " password") => {
+    let r = await send("login", { username, password });
+    if (r.status === 401 && first && username === "boss") r = await send("signup", { username, password });
+    assert.equal(r.status, 303, username + " cannot sign in");
+    return r.headers.get("set-cookie").split(";")[0];
+  };
+  try {
+    await until("another server", () => fetch(base + "panel.css").then(r => r.ok, () => false));
+    await run({ base, port, env: own, send, get, api, signIn });
+  } finally { other.kill("SIGTERM"); await ended; }
+};
 const rowOf = async id => until("the log row", async () => (await (await admin("GET", "requests?limit=1000")).json()).find(r => r.id === id));
 
 cli("config", "import", join(dir, "config.json"));
 const KEY = cli("keys", "create", "main");
 await start();
+COOKIE = (await submit("signup", { username: "boss", password: "boss password" })).headers.get("set-cookie").split(";")[0];
 
 const tests = {
   async "keys are needed, and mistakes are explained"() {
@@ -288,6 +312,7 @@ const tests = {
     const s = net.connect(PORT, "127.0.0.1", () => s.write(`POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer ${KEY}\r\nContent-Length: ${body.length}\r\n\r\n${body}`));
     s.pause();
     const ended = new Promise((ok, no) => { s.on("end", ok); s.on("error", no); });
+    await until("the provider to start", () => flooded > 0, 20_000);
     await sleep(1500);
     const stuck = flooded;
     assert.ok(stuck > 0 && stuck < 640, `${stuck} of 1280 pieces were read for a client that takes none`);
@@ -386,8 +411,8 @@ const tests = {
     assert.ok(all.every(t => t.includes("[DONE]")));
   },
   async "the admin side"() {
-    assert.equal((await fetch(URL_ + "/backstage/api/keys")).status, 403);
-    const page = await fetch(URL_ + "/backstage/");
+    assert.equal((await fetch(URL_ + "/backstage/api/keys")).status, 401);
+    const page = await panel("");
     assert.match(await page.text(), /<title>Overview · Blood gateway<\/title>/);
     const made = await (await admin("POST", "keys", JSON.stringify({ name: "web" }))).json();
     assert.equal((await post("/v1/chat/completions", ask("ant/claude"), made.key)).status, 200);
@@ -399,7 +424,7 @@ const tests = {
     assert.equal((await admin("PUT", "config", JSON.stringify(config), { "if-match": c.revision })).status, 200);
     assert.equal((await admin("PUT", "config", "{}", { "if-match": c.revision })).status, 409);
     assert.equal((await post("/v1/chat/completions", ask("extra"))).status, 200);
-    const metrics = await (await fetch(URL_ + "/backstage/metrics", { headers: { "x-requested-with": "blood-gateway" } })).text();
+    const metrics = await (await fetch(URL_ + "/backstage/metrics", { headers: TOKEN })).text();
     assert.match(metrics, /gateway_requests_total\{mode="unified",route="extra",provider="ant",status="200"\} 1/);
     assert.match(metrics, /gateway_requests_running 0/);
     assert.match(metrics, /gateway_body_bytes_held 0/);
@@ -409,7 +434,7 @@ const tests = {
   async "the panel shows its pages, and nothing in them becomes markup"() {
     await (await post("/v1/chat/completions", ask("oai/ok"), KEY, { "x-app-name": "<i>app</i>" })).text();
     await until("the log row", async () => (await (await panel("requests")).text()).includes("&lt;i&gt;app&lt;/i&gt;"));
-    for (const path of ["", "?show=cost&by=key&range=7d", "requests", "requests?q=status%3Aerror", "providers", "providers/edit?name=oai", "models", "models/edit?name=priced", "routes", "routes/edit?name=backup", "keys", "keys/edit", "connect", "connect?app=opencode", "connect?app=codex", "connect?app=pi", "connect?app=oh-my-pi", "connect?app=t3-code", "connect?app=fx", "connect?app=ai-sdk", "status", "settings"]) {
+    for (const path of ["", "?show=cost&by=key&range=7d", "requests", "requests?q=status%3Aerror", "providers", "providers/edit?name=oai", "models", "models/edit?name=priced", "routes", "routes/edit?name=backup", "keys", "keys/edit", "connect", "connect?app=opencode", "connect?app=codex", "connect?app=pi", "connect?app=oh-my-pi", "connect?app=t3-code", "connect?app=fx", "connect?app=ai-sdk", "status", "settings", "users", "users/edit"]) {
       const r = await panel(path);
       const text = await r.text();
       assert.equal(r.status, 200, path);
@@ -524,54 +549,221 @@ const tests = {
       assert.equal((await submit("keys/save", form, headers)).status, 403, JSON.stringify(headers));
     }
     assert.equal((await submit("keys/save", form, { origin: URL_ })).status, 200);
-    // fetch() cannot set Host, so this goes over a plain socket: a name that was pointed at this machine.
-    const answer = await new Promise((ok, no) => { const s = net.connect(PORT, "127.0.0.1", () => s.write("GET /backstage/keys HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")); let t = ""; s.on("data", d => t += d); s.on("end", () => ok(t)); s.on("error", no); });
-    assert.match(answer, /^HTTP\/1\.1 403/);
   },
-  async "with a token the panel asks for it once"() {
-    const port = await freePort();
-    const base = `http://127.0.0.1:${port}/backstage/`;
-    const other = spawn(BIN, ["serve"], { env: { ...env, GATEWAY_ADDR: `127.0.0.1:${port}`, GATEWAY_DB: join(dir, "token.db"), GATEWAY_ADMIN_TOKEN: "open sesame", GATEWAY_WORKERS: "8" }, stdio: "ignore" });
-    try {
-      await until("the second server", () => fetch(base + "panel.css").then(r => r.ok, () => false));
-      const send = (path, form, headers = {}) => fetch(base + path, { method: "POST", redirect: "manual", headers: { "sec-fetch-site": "same-origin", ...headers }, body: new URLSearchParams(form) });
-      const get = (path, headers = {}) => fetch(base + path, { redirect: "manual", headers });
+  async "people sign in with a name and a password"() {
+    await withAccounts("token.db", {}, async ({ base, port, send, get, first }) => {
       let r = await get("keys?done=saved");
       assert.equal(r.status, 303);
       r = await fetch(new URL(r.headers.get("location"), base));
       assert.equal(new URL(r.url).pathname, "/backstage/login");
-      assert.equal(r.status, 200);
-      assert.match(await plain(r), /name="next" value="\/backstage\/keys\?done=saved"/);
-      assert.equal((await get("")).headers.get("location"), "/backstage/login");
+      let text = await plain(r);
+      assert.ok(text.includes('action="/backstage/signup"') && !/token/i.test(text), "a fresh gateway does not ask for the first account alone");
+      // Whoever makes the first account is an admin, so it takes someone on this machine.
+      for (const far of [{ "x-forwarded-for": "203.0.113.9" }, { forwarded: "for=203.0.113.9" }]) {
+        assert.equal((await get("login", far)).status, 403);
+        assert.equal((await send("signup", { username: "evil", password: "evil password" }, far)).status, 403);
+      }
+      const named = (method, path, body = "") => new Promise((ok, no) => { const s = net.connect(port, "127.0.0.1", () => s.write(`${method} /backstage/${path} HTTP/1.1\r\nHost: evil.example\r\nOrigin: http://evil.example\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`)); let t = ""; s.on("data", d => t += d); s.on("end", () => ok(t)); s.on("error", no); });
+      assert.match(await named("GET", "login"), /^HTTP\/1\.1 403/);
+      assert.match(await named("POST", "signup", "username=evil&password=evil+password"), /^HTTP\/1\.1 403/);
+      assert.equal((await send("keys/save", { name: "x" })).status, 401);
+      const boss = { username: "Boss", password: "boss password" };
+      for (const [change, status] of [[{ password: "short" }, 400], [{ username: "a b" }, 400], [{ username: "" }, 400], [{ username: "bosspassword", password: "BossPassword" }, 400]]) {
+        r = await send("signup", { ...boss, ...change });
+        assert.equal(r.status, status, JSON.stringify(change));
+        assert.equal(r.headers.get("set-cookie"), null);
+      }
+      for (const site of ["cross-site", "same-site", "none"]) assert.equal((await send("signup", boss, { "sec-fetch-site": site })).status, 403);
+      const made = await Promise.all([1, 2, 3].map(n => send("signup", { ...boss, username: "boss" + n })));
+      assert.equal(made.filter(x => x.headers.get("set-cookie")).length, 1, "several first accounts");
+      const name = "boss" + (made.findIndex(x => x.headers.get("set-cookie")) + 1);
+      assert.equal((await send("signup", { ...boss, username: "late" })).status, 403);
+      assert.equal((await send("login", { token: "open sesame", username: name, password: "open sesame" })).status, 401);
+      // With an account there, other machines may sign in.
+      assert.equal((await get("login", { "x-forwarded-for": "203.0.113.9" })).status, 200);
+      const login = { username: name, password: "boss password" };
+      r = await get("login?next=/backstage/keys");
+      assert.match(await plain(r), /name="next" value="\/backstage\/keys"/);
       assert.ok(!(await (await get("login?next=" + encodeURIComponent('"><script>alert(1)</script>'))).text()).includes("<script>alert"));
       assert.equal((await send("keys/save", { name: "x" })).status, 401);
-      r = await send("login", { token: "wrong", next: "/backstage/keys" });
-      assert.equal(r.status, 401);
-      assert.equal(r.headers.get("set-cookie"), null);
-      assert.equal((await send("login", { token: "open sesame" }, { "sec-fetch-site": "cross-site" })).status, 403);
+      for (const wrong of [{ password: "wrong" }, { password: "" }, { username: "nobody" }, { username: "" }, { username: '"><script>alert(1)</script>' }]) {
+        r = await send("login", { ...login, ...wrong });
+        assert.equal(r.status, 401, JSON.stringify(wrong));
+        assert.equal(r.headers.get("set-cookie"), null);
+        const text = await r.text();
+        assert.match(text, /That user name or password is not right/);
+        assert.ok(!text.includes("<script>alert"));
+      }
+      assert.equal((await send("login", login, { "sec-fetch-site": "cross-site" })).status, 403);
       for (const next of ["https://evil.example/", "//evil.example", "/backstage/../v1", "/backstage/%2e%2e/v1", "/backstage/logout", "/v1/models", "javascript:alert(1)", "/backstage/\r\nX-Evil: 1"]) {
-        r = await send("login", { token: "open sesame", next });
+        r = await send("login", { ...login, next });
         assert.equal(r.status, 303);
         assert.equal(r.headers.get("location"), "/backstage/", next);
         assert.equal(r.headers.get("x-evil"), null);
       }
-      r = await send("login", { token: "open sesame", next: "/backstage/keys" }, { "x-forwarded-proto": "https" });
+      r = await send("login", { ...login, username: " " + name.toUpperCase() + " ", next: "/backstage/keys" }, { "x-forwarded-proto": "https" });
       assert.match(r.headers.get("set-cookie"), /; Secure$/);
-      r = await send("login", { token: "open sesame", next: "/backstage/keys" });
+      r = await send("login", { ...login, next: "/backstage/keys" });
       assert.equal(r.headers.get("location"), "/backstage/keys");
       assert.match(r.headers.get("set-cookie"), /; HttpOnly; SameSite=Strict$/);
       const cookie = r.headers.get("set-cookie").split(";")[0];
       assert.equal((await get("keys", { cookie })).status, 200);
       assert.equal((await get("keys", { cookie: cookie + "x" })).status, 303);
       assert.equal((await get("login?next=/backstage/keys", { cookie })).headers.get("location"), "/backstage/keys");
-      assert.equal((await get("login?next=//evil.example", { cookie })).headers.get("location"), "/backstage/");
       assert.equal((await fetch(base + "api/keys", { headers: { cookie } })).status, 401, "the cookie opens the JSON API");
       assert.equal((await fetch(base + "api/keys", { headers: { authorization: "Bearer open sesame" } })).status, 200);
       r = await send("logout", {}, { cookie });
       assert.equal(r.headers.get("location"), "/backstage/login?done=signed-out");
       assert.match(await (await get("login?done=signed-out")).text(), /You are signed out/);
       assert.equal((await get("keys", { cookie })).status, 303);
-    } finally { other.kill("SIGTERM"); }
+      // Guessing has to wait, also when many guesses come at once, and other people do not.
+      const guesses = [];
+      for (let i = 0; i < 6; i++) guesses.push(...await Promise.all([1, 2, 3, 4].map(() => send("login", { username: "victim", password: "guess" }).then(x => x.status))));
+      assert.equal(guesses.filter(s => s === 401).length, 10, guesses.join(" "));
+      assert.ok(guesses.slice(12).every(s => s === 429), guesses.join(" "));
+      assert.equal((await send("login", login)).status, 303);
+    });
+  },
+  async "a member sees only what is theirs"() {
+    await withAccounts("roles.db", {}, async ({ base, port, env: own, send, get, signIn, api }) => {
+      const boss = { cookie: await signIn("boss") };
+      const page = async (path, who) => plain(await get(path, who));
+      for (const [username, role] of [["anna", "member"], ["ben", "member"]]) assert.equal((await send("users/save", { username, role, password: username + " password" }, boss)).status, 303);
+      assert.equal((await send("users/save", { username: "Anna", role: "admin", password: "another password" }, boss)).status, 400, "two people with one name");
+      assert.equal((await send("users/save", { username: "cara", role: "owner", password: "cara password" }, boss)).status, 400);
+      const id = {};
+      for (const m of (await page("users", boss)).matchAll(/<td>(\w+)(?:<small>you<\/small>)?<\/td>.*?users\/edit\?id=(\w+)/g)) id[m[1]] = m[2];
+      assert.deepEqual(Object.keys(id), ["anna", "ben", "boss"]);
+      assert.ok(!(await page("users", boss)).includes("argon2id"));
+      const provider = { fresh: "1", name: "oai", kind: "openai_compatible", base_url: MOCK + "/v1", keys: "MOCK_KEY", allow_private: "1" };
+      assert.equal((await send("providers/save", provider, boss)).status, 303);
+      const key = {};
+      for (const who of ["anna", "ben", ""]) key[who] = /<pre id="new-key">(bgw_[^<]+)</.exec(await plain(await send("keys/save", { name: (who || "shared") + "-laptop", owner: id[who] ?? "" }, boss)))[1];
+      assert.equal((await send("keys/save", { name: "x", owner: "nobody" }, boss)).status, 400);
+      const chat = (who, app) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", headers: { authorization: "Bearer " + key[who], "x-app-name": app }, body: JSON.stringify(ask("oai/ok")) });
+      const request = {};
+      for (const who of ["anna", "ben", ""]) { const r = await chat(who, "app-of-" + (who || "all")); assert.equal(r.status, 200); request[who] = r.headers.get("x-gateway-request-id"); }
+      await until("the log rows", async () => { const t = await page("requests", boss); return ["anna", "ben", "all"].every(w => t.includes("app-of-" + w)); });
+
+      const anna = { cookie: await signIn("anna") };
+      assert.equal((await get("", anna)).status, 200);
+      let text = await page("keys", anna);
+      assert.ok(text.includes("anna-laptop") && !text.includes("ben-laptop") && !text.includes("shared-laptop") && !text.includes("keys/edit") && !text.includes("keys/revoke"));
+      const keyOf = who => key[who].split("_")[1];
+      for (const path of ["requests", "requests?range=all", "requests?q=app-of", "requests?q=key%3Aben", "requests?q=-app%3Aanna", "requests?key=" + keyOf("ben"), "requests?id=" + request.ben, "requests?id=" + request[""], "?by=key", "?by=app", "?by=app&range=30d"]) {
+        text = await page(path, anna);
+        // What was typed into the search stands in its field again.
+        text = text.replace(/<input type="search"[^>]*>/, "");
+        assert.ok(!text.includes("app-of-ben") && !text.includes("app-of-all") && !text.includes("ben-laptop") && !text.includes("shared-laptop"), path);
+        assert.ok(!text.includes(`<code>${request.ben}</code>`) && !text.includes(`<code>${request[""]}</code>`), path);
+      }
+      assert.match(await page("requests?id=" + request.anna, anna), new RegExp(`<code>${request.anna}</code>`));
+      assert.match(await page("requests", anna), /<strong>1<\/strong><span>in this view/);
+      assert.match(await page("requests?id=" + request.ben, boss), new RegExp(`<code>${request.ben}</code>`));
+      // Every page and form that is not on a member's list is refused, and changes nothing.
+      const before = await (await api("GET", "config")).text();
+      for (const path of ["providers", "providers/edit?name=oai", "models", "models/edit", "routes", "routes/edit", "keys/edit", "keys/edit?id=" + keyOf("anna"), "users", "users/edit", "users/edit?id=" + id.anna, "status", "settings", "nothing-here", "account/", "Settings", "//settings"]) assert.equal((await get(path, anna)).status, 403, path);
+      for (const [path, form] of [["providers/save", provider], ["providers/check", { name: "oai" }], ["providers/remove", { name: "oai" }], ["providers/keys/remove", { id: "x" }], ["models/save", { fresh: "1", name: "m", provider: "oai" }], ["routes/save", { fresh: "1", name: "r", targets: "oai/ok" }], ["keys/save", { name: "mine" }], ["keys/save", { id: keyOf("ben"), name: "taken", owner: id.anna }], ["keys/revoke", { id: keyOf("ben") }], ["users/save", { id: id.anna, role: "admin" }], ["users/save", { username: "evil", role: "admin", password: "evil password" }], ["users/remove", { id: id.ben }], ["settings/limits", { rpm: "1" }], ["settings/text", { config: "{}" }]]) assert.equal((await send(path, form, anna)).status, 403, path);
+      assert.equal(await (await api("GET", "config")).text(), before);
+      assert.equal((await chat("ben", "x")).status, 200);
+      text = await page("", anna);
+      assert.deepEqual([.../<nav.*?<\/nav>/s.exec(text)[0].matchAll(/>(\w+)<\/a>/g)].map(m => m[1]), ["Overview", "Requests", "Keys", "Connect"]);
+      assert.ok(!(await page("connect", anna)).includes("keys/edit"));
+
+      // A password change needs the old one, and signs out the other browsers.
+      const other = { cookie: await signIn("anna") };
+      assert.equal((await send("account", { current: "wrong", password: "new anna password" }, anna)).status, 400);
+      assert.equal((await send("account", { current: "anna password", password: "short" }, anna)).status, 400);
+      assert.equal((await send("account", { current: "anna password", password: " new anna password " }, anna)).status, 303);
+      assert.equal((await get("keys", anna)).status, 200);
+      assert.equal((await get("keys", other)).status, 303);
+      assert.equal((await send("login", { username: "anna", password: "anna password" })).status, 401);
+      assert.equal((await send("login", { username: "anna", password: " new anna password " })).status, 303);
+      // A new role counts at once, for a browser that is signed in already.
+      assert.equal((await send("users/save", { id: id.anna, role: "admin" }, boss)).status, 303);
+      assert.equal((await get("settings", anna)).status, 200);
+      assert.equal((await send("users/save", { id: id.anna, role: "member" }, boss)).status, 303);
+      assert.equal((await get("settings", anna)).status, 403);
+      // There is always an admin.
+      assert.equal((await send("users/save", { id: id.boss, role: "member" }, boss)).status, 400);
+      assert.equal((await send("users/remove", { id: id.boss }, boss)).status, 400);
+      // Whoever is removed is out, and so are their keys. Nobody else's are.
+      const ben = { cookie: await signIn("ben") };
+      assert.equal((await send("users/remove", { id: id.ben }, boss)).status, 303);
+      assert.equal((await get("keys", ben)).status, 303);
+      assert.equal((await chat("ben", "x")).status, 401);
+      assert.equal((await chat("anna", "x")).status, 200);
+      assert.equal((await chat("", "x")).status, 200);
+      assert.equal((await send("login", { username: "ben", password: "ben password" })).status, 401);
+      // The command line does the same, and a running gateway notices.
+      const run = (...args) => execFileSync(BIN, args, { env: own, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+      const plainText = run("users", "create", "dora");
+      assert.equal(run("users", "list"), "member  anna\nadmin  boss\nmember  dora");
+      run("keys", "create", "dora-phone", "--user", "dora");
+      // Not by signing in again and again: that is what a guesser does.
+      await until("the new account", async () => (await page("users", boss)).includes("<td>dora</td>") && (await page("keys", boss)).includes("dora-phone"));
+      assert.match(await page("keys", { cookie: await signIn("dora", plainText) }), /dora-phone/);
+      const again = run("users", "password", "boss");
+      await until("the old session to end", async () => (await get("users", boss)).status === 303);
+      assert.equal((await send("login", { username: "boss", password: again })).status, 303);
+      assert.throws(() => run("users", "remove", "boss"), /only admin/);
+      run("users", "remove", "dora");
+      for (const f of readdirSync(dir).filter(f => f.startsWith("roles.db"))) for (const secret of ["new anna password", plainText, again]) assert.ok(!readFileSync(join(dir, f)).includes(secret), f + " holds a password");
+    });
+  },
+  async "only the first person signs up, unless that is allowed"() {
+    const form = (username, more = {}) => ({ username, password: username + " password", ...more });
+    await withAccounts("closed.db", {}, async ({ base, send, get, signIn }) => {
+      assert.match(await plain(await get("login")), /action="\/backstage\/signup"/);
+      const boss = { cookie: await signIn("boss") };
+      for (const path of ["signup", "login"]) { const text = await plain(await get(path)); assert.ok(!text.includes("backstage/signup"), path + " offers a closed sign-up"); }
+      assert.equal((await get("signup")).status, 403);
+      const r = await send("signup", form("eve"));
+      assert.equal(r.status, 403);
+      assert.equal(r.headers.get("set-cookie"), null);
+      assert.match(await r.text(), /Sign-up is closed/);
+      assert.ok(!(await plain(await get("users", boss))).includes("<td>eve"));
+      // An admin still adds people.
+      assert.equal((await send("users/save", form("anna", { role: "member" }), boss)).status, 303);
+    });
+    await withAccounts("welcome.db", { GATEWAY_SIGNUPS: "on" }, async ({ base, send, get, signIn }) => {
+      const far = { "x-forwarded-for": "203.0.113.9" };
+      assert.equal((await send("signup", form("eve"), far)).status, 403, "a stranger became the admin");
+      const boss = { cookie: await signIn("boss") };
+      assert.match(await plain(await get("login")), /href="\/backstage\/signup"/);
+      assert.equal((await get("signup", far)).status, 200);
+      // Whatever a form asks for, whoever signs up is a member.
+      let r = await send("signup", form("Eve", { role: "admin", id: "x" }), far);
+      assert.equal(r.status, 303);
+      const eve = { cookie: r.headers.get("set-cookie").split(";")[0] };
+      assert.match(await plain(await get("", eve)), /You have no key yet/);
+      assert.equal((await get("users", eve)).status, 403);
+      assert.equal((await send("signup", form("eve"))).status, 400, "a taken name");
+      assert.equal((await send("signup", form("boss", { password: "taken over now" }))).status, 400);
+      assert.equal((await get("users", boss)).status, 200);
+      assert.equal((await send("signup", form("fay"), { "sec-fetch-site": "cross-site" })).status, 403);
+      const many = [];
+      for (let i = 0; i < 32; i++) many.push((await send("signup", form("guest" + i))).status);
+      assert.ok(many.slice(0, 20).every(s => s === 303) && many.at(-1) === 429, many.join(" "));
+      assert.equal((await send("login", form("eve", { password: "Eve password" }))).status, 303);
+    });
+    assert.throws(() => execFileSync(BIN, ["serve"], { env: { ...env, GATEWAY_SIGNUPS: "maybe" }, stdio: "pipe", timeout: 5000 }), e => /GATEWAY_SIGNUPS must be on or off/.test(e.stderr));
+  },
+  async "accounts close a gateway that has no token"() {
+    await withAccounts("open.db", { GATEWAY_ADMIN_TOKEN: "" }, async ({ base, send, get, signIn }) => {
+      const api = () => fetch(base + "api/keys", { headers: { "x-requested-with": "blood-gateway" } });
+      assert.equal((await api()).status, 200);
+      assert.equal((await fetch(base + "api/keys")).status, 403);
+      assert.equal((await get("users")).status, 303, "the panel is open without an account");
+      assert.equal((await send("users/save", { username: "boss", role: "admin", password: "boss password" })).status, 401);
+      assert.equal((await send("signup", { username: "boss", password: "boss password" })).status, 303);
+      assert.equal((await get("users")).status, 303);
+      assert.equal((await send("keys/save", { name: "x" })).status, 401);
+      assert.equal((await api()).status, 403, "the JSON API is a way around the login");
+      assert.equal((await fetch(base + "metrics", { headers: { "x-requested-with": "blood-gateway" } })).status, 403);
+      assert.equal((await send("signup", { username: "evil", password: "evil password" })).status, 403);
+      assert.equal((await get("users", { cookie: await signIn("boss") })).status, 200);
+    }, false);
   },
   async "only a signed-in admin adds provider keys, and they stay secret"() {
     const port = await freePort();
@@ -581,16 +773,18 @@ const tests = {
     let other, cookie = "";
     const boot = async more => {
       if (other) { const gone = new Promise(r => other.on("exit", r)); other.kill("SIGTERM"); await gone; }
-      other = spawn(BIN, ["serve"], { env: { ...own, ...more }, stdio: "ignore" });
+      other = spawn(BIN, ["serve"], { env: { ...own, ...more, first: "" }, stdio: "ignore" });
       await until("the server", () => fetch(base + "panel.css").then(r => r.ok, () => false));
-      cookie = (await send("login", { token: "open sesame" })).headers.get("set-cookie").split(";")[0];
+      const boss = { username: "boss", password: "boss password" };
+      const r = await send(more.first ? "signup" : "login", boss, {});
+      cookie = r.headers.get("set-cookie").split(";")[0];
     };
     const send = (path, form, headers = { cookie }) => fetch(base + path, { method: "POST", redirect: "manual", headers: { "sec-fetch-site": "same-origin", ...headers }, body: new URLSearchParams(form) });
     const page = async path => plain(await fetch(base + path, { headers: { cookie } }));
     const api = (method, path, body) => fetch(base + "api/" + path, { method, headers: { authorization: "Bearer open sesame" }, body });
     const openai = { name: "openai", kind: "openai_compatible", base_url: MOCK + "/v1", keys: "OPENAI_API_KEY", allow_private: "1" };
     try {
-      await boot({});
+      await boot({ first: true });
       const client = (await (await api("POST", "keys", JSON.stringify({ name: "app" }))).json()).key;
       const chat = () => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", headers: { authorization: "Bearer " + client }, body: JSON.stringify(ask("openai/ok")) });
       // Neither a stranger nor someone with a gateway key gets to add one.
@@ -629,22 +823,13 @@ const tests = {
       assert.equal((await send("providers/save", openai)).status, 303);
       assert.equal((await chat()).status, 503);
     } finally { other?.kill("SIGTERM"); }
-    // The open panel of a gateway without a token has no admin, so nobody can add keys there.
-    const r = await submit("providers/save", { fresh: "1", name: "vault", kind: "openai_compatible", base_url: "https://x.example/v1", api_key: pasted });
-    assert.equal(r.status, 400);
-    assert.match(await r.text(), /Only an admin can add keys/);
     assert.throws(() => execFileSync(BIN, ["serve"], { env: { ...own, GATEWAY_SECRET_KEY: "short" }, stdio: "pipe", timeout: 5000 }), e => /at least 32/.test(e.stderr));
-  },
-  async "without a token there is nothing to sign in to"() {
-    const r = await fetch(URL_ + "/backstage/login", { redirect: "manual" });
-    assert.equal(r.status, 303);
-    assert.equal(r.headers.get("location"), "/backstage/");
   },
   async "stopping lets a stream finish, and spend survives a restart"() {
     const poor = (await (await admin("GET", "keys")).json()).find(k => k.name === "poor");
     const r = await post("/v1/chat/completions", ask("oai/long", { stream: true }));
     const text = r.text();
-    const held = await (await fetch(URL_ + "/backstage/metrics", { headers: { "x-requested-with": "blood-gateway" } })).text();
+    const held = await (await fetch(URL_ + "/backstage/metrics", { headers: TOKEN })).text();
     assert.match(held, /gateway_requests_running 1\n/);
     assert.match(held, /gateway_body_bytes_held 0\n/, "a body is kept although its answer has begun");
     server.kill("SIGTERM");

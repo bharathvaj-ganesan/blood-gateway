@@ -62,3 +62,27 @@ test "two editors cannot overwrite each other's configuration" {
         assert read_meta(mut db, "config")? == "{\"c\":1}"
     }
 }
+
+test "there is always an admin, and keys go with their owner" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare_store(mut db)?
+        let anna = User { id: "a", name: "anna", role: .Member, password: "p" }
+        let boss = User { id: "b", name: "boss", role: .Admin, password: "p" }
+        assert insert_user(mut db, anna)? != ""
+        assert insert_first_user(mut db, boss)? && !insert_first_user(mut db, User { id: "c", name: "late", role: .Admin, password: "p" })?
+        assert insert_user(mut db, anna)? == "" && insert_user(mut db, User { id: "d", name: "anna", role: .Member, password: "p" })? != ""
+        insert_key(mut db, ApiKey { id: "k1", name: "hers", hash: "h", owner: "a" })?
+        insert_key(mut db, ApiKey { id: "k2", name: "nobody's", hash: "h" })?
+        assert update_user(mut db, User { id: "b", name: "boss", role: .Member, password: "p" })? != "" && delete_user(mut db, "b")? != ""
+        assert delete_user(mut db, "nope")? != "" && delete_user(mut db, "")? != ""
+        assert read_keys(mut db)?[0].owner == "a" && read_keys(mut db)?[1].owner == ""
+        assert update_key(mut db, ApiKey { id: "k2", name: "shared", hash: "h", owner: "b" })?
+        assert read_keys(mut db)?[1].owner == "b"
+        assert delete_user(mut db, "a")? == ""
+        let keys = read_keys(mut db)?
+        assert keys[0].revoked && keys[0].owner == "" && !keys[1].revoked
+        assert [u.name.clone() for u in read_users(mut db)?] == ["boss"]
+    }
+}

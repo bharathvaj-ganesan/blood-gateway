@@ -1,0 +1,238 @@
+/// The people who may sign in to the panel: their roles, their passwords, and the browsers they
+/// are signed in with.
+namespace blood_gateway
+
+@derive(Copy, Eq, Show)
+pub enum UserRole {
+    /// Sees their own keys, and what went through those.
+    Member,
+    /// Sees and changes everything.
+    Admin,
+}
+
+pub fn UserRole.text(r: UserRole) -> str { match r { .Member => "member", .Admin => "admin" } }
+
+pub fn role_of(text: str) -> Option<UserRole> { match text { "member" => .Some(.Member), "admin" => .Some(.Admin), _ => .None } }
+
+@derive(Eq)
+pub struct User {
+    pub id: str,
+    /// In small letters, so that two people cannot have names that look the same.
+    pub name: str,
+    pub role: UserRole,
+    /// What [[seal_password]] made of the password.
+    pub password: str,
+    pub created: str = "",
+}
+
+/// Who looks at a page.
+pub struct Viewer {
+    pub id: str = "",
+    pub name: str = "",
+    pub role: UserRole = .Member,
+    /// The hash of the cookie this browser is signed in with.
+    pub session: str = "",
+}
+
+pub fn Viewer.is_admin(v: Viewer) -> bool { v.role is .Admin }
+
+// Passwords
+
+pub const MIN_PASSWORD: u64 = 10
+pub const MAX_PASSWORD: u64 = 200
+/// Argon2id with the settings OWASP recommends. They are stored with each hash, so raising them
+/// later leaves older passwords working.
+priv const MEMORY_KIB: u64 = 19_456
+priv const PASSES: u64 = 2
+priv const LANES: u64 = 1
+/// Compared when there is no such person, so that the time taken does not tell which names exist.
+priv const NOBODY: str = "argon2id:19456:2:1:0000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn stretch(plain: str, salt: str, memory: u64, passes: u64, lanes: u64) -> Option<str> {
+    let params = std.crypto.Argon2Params { mem_kib: memory.to_u32(), iterations: passes.to_u32(), parallelism: lanes.to_u32() }
+    let tag = try { std.crypto.argon2(plain, salt, "", "", params, 32)? } catch { _ => return .None }
+    .Some(std.enc.hex_str(tag))
+}
+
+pub fn seal_password(plain: str) -> str needs { std.sys.Random } fails { BadRequest } {
+    let salt = random_text(22) ?? fail BadRequest { message: "The system gave no random numbers. Try again." }
+    let tag = stretch(plain, salt, MEMORY_KIB, PASSES, LANES) ?? fail BadRequest { message: "That password cannot be used." }
+    "argon2id:$MEMORY_KIB:$PASSES:$LANES:$salt:$tag"
+}
+
+pub fn password_is(sealed: str, plain: str) -> bool {
+    let parts = [p.clone() for p in sealed.split(":")]
+    if parts.len() != 6 || parts[0] != "argon2id" || plain.len() > MAX_PASSWORD { return false }
+    let memory: u64 = std.num.parse_u64(parts[1]) ?? 0
+    let passes: u64 = std.num.parse_u64(parts[2]) ?? 0
+    let lanes: u64 = std.num.parse_u64(parts[3]) ?? 0
+    // A damaged row must not take all the memory.
+    if memory > 262_144 || passes > 10 || lanes > 8 { return false }
+    let tag = stretch(plain, parts[4], memory, passes, lanes) ?? return false
+    std.crypto.ct_eq(tag, parts[5])
+}
+
+pub fn check_new_password(name: str, plain: str) fails { BadRequest } {
+    if plain.len() < MIN_PASSWORD || plain.len() > MAX_PASSWORD { fail BadRequest { message: "A password has $MIN_PASSWORD to $MAX_PASSWORD characters." } }
+    if ascii_lower(plain) == name { fail BadRequest { message: "The password must not be the user name." } }
+}
+
+/// The name as it is stored.
+pub fn check_user_name(given: str) -> str fails { BadRequest } {
+    let name = ascii_lower(given.trim())
+    let bad: BadRequest = BadRequest { message: "A user name has 2 to 60 letters, digits, dots, dashes, underscores or @." }
+    if name.len() < 2 || name.len() > 60 { fail bad }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '@') { fail bad }
+    }
+    name
+}
+
+/// A new account. Nothing is saved yet.
+pub fn make_user(given: str, role: UserRole, plain: str) -> User needs { std.sys.Random, std.sys.Clock } fails { BadRequest } {
+    let name = check_user_name(given)?
+    check_new_password(name, plain)?
+    let id = random_text(12) ?? fail BadRequest { message: "The system gave no random numbers. Try again." }
+    User { id, name, role, password: seal_password(plain)?, created: std.time.format_rfc3339(std.sys.Clock.wall()) }
+}
+
+pub fn Gateway.all_users(gw: Gateway) -> Vec<User> { gw.snapshot.with { mut s => s.users.clone() } }
+
+/// Whether someone without an account may make one: the first person always, others if that is on.
+pub fn Gateway.may_sign_up(gw: Gateway) -> bool { gw.options.signups || !gw.has_users() }
+
+pub fn Gateway.has_users(gw: Gateway) -> bool { gw.snapshot.with { mut s => s.users.len() > 0 } }
+
+priv fn Gateway.user_where(gw: Gateway, id: str, name: str) -> Option<User> {
+    for u in gw.all_users() { if (!id.is_empty() && u.id == id) || (!name.is_empty() && u.name == name) { return .Some(u.clone()) } }
+    .None
+}
+
+pub fn Gateway.user_by_id(gw: Gateway, id: str) -> Option<User> { gw.user_where(id, "") }
+
+pub fn Gateway.user_by_name(gw: Gateway, name: str) -> Option<User> { gw.user_where("", name) }
+
+// Signing in
+
+/// A signed-in browser. Its cookie is known only by its hash.
+pub struct Session {
+    pub hash: str,
+    pub until: u64,
+    pub user: str,
+    /// The hash of the sealed password at that time. A new password ends the session.
+    pub stamp: str,
+}
+
+/// Tries for one name since its last success.
+pub struct Tries { pub name: str, pub count: u64, pub last: u64 }
+
+/// Who is signed in, and who tries to.
+pub struct Door { pub sessions: Vec<Session> = [], pub tries: Vec<Tries> = [], pub checking: u64 = 0, pub signups: Vec<u64> = [] }
+
+pub const SESSION_SECONDS: u64 = 604_800
+priv const SESSIONS_EACH: u64 = 10
+/// Each check takes about 20 MB and keeps a worker busy, so strangers must not start many.
+priv const CHECKS_AT_ONCE: u64 = 4
+priv const TRIES_BEFORE_WAIT: u64 = 10
+priv const WAIT_NS: u64 = 60_000_000_000
+priv const FORGET_NS: u64 = 900_000_000_000
+priv const NAMES_KEPT: u64 = 1000
+priv const SIGNUPS_EACH_HOUR: u64 = 30
+priv const SIGNUP_NS: u64 = 3_600_000_000_000
+
+/// Lets a try begin, or says why it has to wait. It is counted before it is checked, so that many
+/// at the same time are no way around the limit.
+pub fn Door.begin(mut d: Door, name: str, now: u64) -> str {
+    d.tries.retain { t => t.last + FORGET_NS > now }
+    if d.checking >= CHECKS_AT_ONCE { return "Too many people are signing in at the moment. Try again shortly." }
+    let known = false
+    for i in 0..d.tries.len() {
+        if d.tries[i].name == name {
+            if d.tries[i].count >= TRIES_BEFORE_WAIT && d.tries[i].last + WAIT_NS > now { return "Too many wrong tries for this name. Wait a minute, then try again." }
+            d.tries[i].count += 1
+            d.tries[i].last = now
+            known = true
+        }
+    }
+    if !known {
+        if d.tries.len() >= NAMES_KEPT {
+            // The name with the fewest tries goes, so that made-up names cannot push out one under attack.
+            let least = d.tries[0].count
+            for i in 0..d.tries.len() { least = std.num.min(least, d.tries[i].count) }
+            let gone = false
+            d.tries.retain { t => if !gone && t.count == least { gone = true; false } else { true } }
+        }
+        d.tries.push(Tries { name: name.clone(), count: 1, last: now })
+    }
+    d.checking += 1
+    ""
+}
+
+pub fn Door.finish(mut d: Door, name: str, right: bool) {
+    d.checking = d.checking.saturating_sub(1)
+    if right { d.tries.retain { t => t.name != name } }
+}
+
+/// Lets someone make an account, or says why not now. With sign-up open that can be anybody, so
+/// there is a limit to how many accounts they can fill the database with, and names they can try.
+pub fn Door.begin_signup(mut d: Door, now: u64) -> str {
+    d.signups.retain { at => at + SIGNUP_NS > now }
+    if d.checking >= CHECKS_AT_ONCE { return "Too many people are signing in at the moment. Try again shortly." }
+    if d.signups.len() >= SIGNUPS_EACH_HOUR { return "Too many people signed up in the last hour. Try again later." }
+    d.signups.push(now)
+    d.checking += 1
+    ""
+}
+
+/// Checks a password. Returns the status and message of a refusal, or `None` when it is right.
+pub fn Gateway.refuse_password(gw: Gateway, name: str, user: Option<User>, plain: str) -> Option<(u16, str)> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // What someone typed as a name may be long.
+    let short = hash_secret(name)
+    let wait = gw.door.with { mut d => d.begin(short, now) }
+    if !wait.is_empty() { return .Some((429, wait)) }
+    let (sealed, exists) = match user { .Some(u) => (u.password.clone(), true), .None => (NOBODY, false) }
+    let right = password_is(sealed, plain) && exists
+    gw.door.with { mut d => d.finish(short, right) }
+    if right { .None } else { .Some((401, "That user name or password is not right.")) }
+}
+
+/// Signs a browser in, and returns what its cookie holds.
+pub fn Gateway.start_session(gw: Gateway, u: User) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let secret = random_text(43) ?? return .None
+    let now = std.sys.Clock.now()
+    let fresh = Session { hash: hash_secret(secret), until: now + SESSION_SECONDS * 1_000_000_000, user: u.id.clone(), stamp: hash_secret(u.password) }
+    gw.door.with { mut d =>
+        d.sessions.retain { s => s.until > now }
+        // Someone's oldest makes room, so that signing in often cannot fill the memory.
+        let mine: u64 = 0
+        for i in 0..d.sessions.len() { if d.sessions[i].user == u.id { mine += 1 } }
+        let extra = (mine + 1).saturating_sub(SESSIONS_EACH)
+        let seen: u64 = 0
+        d.sessions.retain { s => if s.user == u.id { seen += 1; seen > extra } else { true } }
+        d.sessions.push(fresh)
+    }
+    .Some(secret)
+}
+
+/// Keeps this browser signed in after its owner changed the password. Their others are signed out.
+pub fn Gateway.keep_session(gw: Gateway, session: str, sealed: str) {
+    gw.door.with { mut d => for i in 0..d.sessions.len() { if d.sessions[i].hash == session { d.sessions[i].stamp = hash_secret(sealed) } } }
+}
+
+/// Who a cookie belongs to. The account is looked up each time, so that a new role, a new password
+/// or a removal counts from the next page on.
+pub fn Gateway.viewer_of(gw: Gateway, cookie: str) -> Option<Viewer> needs { std.sys.Clock } {
+    if cookie.is_empty() { return .None }
+    let hash = hash_secret(cookie)
+    let now = std.sys.Clock.now()
+    let (id, stamp): (str, str) = gw.door.with { mut d =>
+        let found: (str, str) = ("", "")
+        for i in 0..d.sessions.len() { if std.crypto.ct_eq(d.sessions[i].hash, hash) && d.sessions[i].until > now { found = (d.sessions[i].user.clone(), d.sessions[i].stamp.clone()) } }
+        found
+    }
+    let u = gw.user_by_id(id) ?? return .None
+    if hash_secret(u.password) != stamp { return .None }
+    .Some(Viewer { id: u.id.clone(), name: u.name.clone(), role: u.role, session: hash })
+}

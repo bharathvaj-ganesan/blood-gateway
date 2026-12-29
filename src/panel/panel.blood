@@ -1,18 +1,13 @@
 /// The operator's panel: who may see it, and which page answers.
 ///
-/// Every page is written here on the server. A browser signs in with the admin token once and then
-/// holds a cookie; the JSON API under `/backstage/api/` keeps using the token itself.
+/// Every page is written here on the server. People sign in with an account and then hold a cookie;
+/// the JSON API under `/backstage/api/` takes a token instead.
 namespace blood_gateway
 
 /// The one page that is shown before signing in.
 pub const LOGIN: str = "/login"
 priv const SESSION_COOKIE: str = "bgw_session"
-priv const SESSION_SECONDS: u64 = 604_800
-priv const MAX_SESSIONS: u64 = 50
 priv const MAX_FORM_BYTES: u64 = 4_194_304
-
-/// A signed-in browser. Its cookie is known only by its hash.
-pub struct Session { pub hash: str, pub until: u64 }
 
 /// What a page or an action answers.
 pub enum Answer {
@@ -33,61 +28,74 @@ pub fn panel(gw: Gateway, mut conn: Conn, r: Request, path: str) needs { Io, std
             _ => (),
         }
     }
-    if panel_off(gw, r) is .Some(why) { return send_page(mut conn, 403, "Not available", "", message_page("The panel is off", why), []) }
-    if !get && r.method != "POST" { return send_page(mut conn, 405, "Not possible", "", message_page("Not possible", "This page takes GET and POST."), []) }
-    if !get && !same_origin(r) { return send_page(mut conn, 403, "Refused", "", message_page("Refused", "This form did not come from the panel itself. Open the panel and try again."), []) }
+    let nobody = Viewer {}
+    if panel_off(gw, r) is .Some(why) { return send_page(mut conn, 403, "Not available", "", message_page("The panel is off", why), nobody) }
+    if !get && r.method != "POST" { return send_page(mut conn, 405, "Not possible", "", message_page("Not possible", "This page takes GET and POST."), nobody) }
+    if !get && !same_origin(r) { return send_page(mut conn, 403, "Refused", "", message_page("Refused", "This form did not come from the panel itself. Open the panel and try again."), nobody) }
     let form = Form {}
     if !get {
         form.raw = match conn.read_body(r, MAX_FORM_BYTES) {
             .Whole { body } => std.text.from_utf8_lossy(body),
-            .TooLarge => return send_page(mut conn, 413, "Too large", "", message_page("Too large", "The form is larger than 4 MB."), []),
+            .TooLarge => return send_page(mut conn, 413, "Too large", "", message_page("Too large", "The form is larger than 4 MB."), nobody),
             .Broken => return,
         }
         if path == LOGIN { return sign_in(gw, mut conn, r, form) }
+        if path == SIGNUP { return sign_up(gw, mut conn, r, form) }
     }
-    if !signed_in(gw, r) {
-        if !get { return send_page(mut conn, 401, "Sign in", LOGIN, sign_in_page("", "You are signed out, so nothing was changed.", ""), []) }
+    let who = gw.viewer_of(cookie_value(r.header("cookie"), SESSION_COOKIE)) ?? {
+        if !get { return send_page(mut conn, 401, "Sign in", LOGIN, front_page(gw, "", "", "You are signed out, so nothing was changed.", ""), nobody) }
         if path == LOGIN {
             let left = if query_value(r.query, "done") == "signed-out" { "You are signed out." } else { "" }
-            return send_page(mut conn, 200, "Sign in", LOGIN, sign_in_page(query_value(r.query, "next"), "", left), [])
+            return send_page(mut conn, 200, "Sign in", LOGIN, front_page(gw, query_value(r.query, "next"), "", "", left), nobody)
+        }
+        if path == SIGNUP {
+            if !gw.may_sign_up() { return send_page(mut conn, 403, "Sign up", LOGIN, front_page(gw, "", "", NO_SIGNUP, ""), nobody) }
+            return send_page(mut conn, 200, "Sign up", LOGIN, signup_page(gw, "", ""), nobody)
         }
         // The first page is where signing in leads anyway.
         let next = if path == "/" && r.query.is_empty() { "" } else { "$PANEL$path${if r.query.is_empty() { "" } else { "?${r.query}" }}" }
         return go(mut conn, link(LOGIN, [("next", next)]), [])
     }
+    if get && path == SIGNUP { return go(mut conn, link("/", []), []) }
     if get && path == LOGIN { return go(mut conn, page_to_open(query_value(r.query, "next")), []) }
-    if !get && path == "/logout" { return sign_out(gw, mut conn, r) }
-    let answer: Answer = try { if get { show(gw, r, path)? } else { act(gw, r, path, form)? } } catch {
+    if !get && path == "/logout" { return sign_out(gw, mut conn, who) }
+    if !who.is_admin() && !member_may(path, get) {
+        return send_page(mut conn, 403, "For admins", "none", message_page("Only admins can do this", "Your account is a member. Ask an admin if you need something changed."), who)
+    }
+    let answer: Answer = try { if get { show(gw, r, path, who)? } else { act(gw, r, path, form, who)? } } catch {
         ConfigError { message } => problem_page(400, "That did not work", message),
         BadRequest { message } => problem_page(400, "That did not work", message),
         _ => problem_page(500, "The database did not answer", "It could not be read or written. Try again in a moment."),
     }
     match answer {
-        .Page { status, title, here, main } => send_page(mut conn, status, title, here, main, []),
+        .Page { status, title, here, main } => send_page(mut conn, status, title, here, main, who),
         .Go { to } => { let _ = conn.respond(303, [("Location", to.as_str().to_owned())], "") },
     }
 }
 
-priv fn show(gw: Gateway, r: Request, path: str) -> Answer needs { Io, std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+priv fn show(gw: Gateway, r: Request, path: str, who: Viewer) -> Answer needs { Io, std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
     match path {
-        "/" => overview_page(gw, r)?,
-        "/requests" => requests_page(gw, r)?,
+        "/" => overview_page(gw, r, who)?,
+        "/requests" => requests_page(gw, r, who)?,
         "/providers" => providers_page(gw, r, html.Html.empty())?,
         "/providers/edit" => edit_provider_page(gw, r)?,
         "/models" => models_page(gw, r),
         "/models/edit" => edit_model_page(gw, r)?,
         "/routes" => routes_page(gw, r),
         "/routes/edit" => edit_route_page(gw, r)?,
-        "/keys" => keys_page(gw, r),
+        "/keys" => keys_page(gw, r, who),
         "/keys/edit" => edit_key_page(gw, r)?,
-        "/connect" => connect_page(gw, r),
+        "/connect" => connect_page(gw, r, who),
+        "/users" => users_page(gw, r, who),
+        "/users/edit" => edit_user_page(gw, r)?,
+        "/account" => account_page(who, query_value(r.query, "done"), "", 200),
         "/status" => status_page(gw),
         "/settings" => settings_page(gw, r)?,
         _ => problem_page(404, "No such page", "The panel has nothing at this address."),
     }
 }
 
-priv fn act(gw: Gateway, r: Request, path: str, form: Form) -> Answer needs { Io, std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+priv fn act(gw: Gateway, r: Request, path: str, form: Form, who: Viewer) -> Answer needs { Io, std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
     match path {
         "/providers/save" => save_provider(gw, form)?,
         "/providers/check" => check_provider(gw, r, form)?,
@@ -99,6 +107,9 @@ priv fn act(gw: Gateway, r: Request, path: str, form: Form) -> Answer needs { Io
         "/routes/remove" => remove_entry(gw, "routes", form)?,
         "/keys/save" => save_key(gw, r, form)?,
         "/keys/revoke" => revoke(gw, form)?,
+        "/users/save" => save_user(gw, form, who)?,
+        "/users/remove" => remove_user(gw, form, who)?,
+        "/account" => change_password(gw, form, who)?,
         "/settings/limits" => save_limits(gw, form)?,
         "/settings/text" => save_text(gw, form)?,
         _ => problem_page(404, "No such action", "The panel has nothing at this address."),
@@ -113,10 +124,13 @@ priv fn message_page(title: str, message: str) -> html.Html { empty_card(title, 
 
 // Who may come in
 
-/// Why the panel is not served to this request at all, whatever it presents.
+/// Why the panel is not served to this request at all. Whoever makes the first account is an admin,
+/// so until there is one, only this machine gets an answer, and nobody who comes through a proxy.
 priv fn panel_off(gw: Gateway, r: Request) -> Option<str> {
-    if !gw.options.admin_token.is_empty() { return .None }
-    open_side_refusal(gw, r)
+    if gw.has_users() { return .None }
+    let passed_on = !r.header("x-forwarded-for").is_empty() || !r.header("forwarded").is_empty()
+    if !passed_on && open_side_refusal(gw, r).is_none() { return .None }
+    .Some("There is no account yet, and the first one can only be made on the machine of the gateway. Run there: blood_gateway users create NAME --role admin")
 }
 
 /// Whether a form was sent by one of the panel's own pages. Browsers say where a request comes
@@ -137,22 +151,10 @@ pub fn cookie_value(header: str, name: str) -> str {
     ""
 }
 
-priv fn signed_in(gw: Gateway, r: Request) -> bool needs { std.sys.Clock } {
-    if gw.options.admin_token.is_empty() { return true }
-    let cookie = cookie_value(r.header("cookie"), SESSION_COOKIE)
-    if cookie.is_empty() { return false }
-    let hash = hash_secret(cookie)
-    let now = std.sys.Clock.now()
-    gw.sessions.with { mut all =>
-        let ok = false
-        for i in 0..all.len() { if std.crypto.ct_eq(all[i].hash, hash) && all[i].until > now { ok = true } }
-        ok
-    }
-}
-
 /// The page someone wanted before they had to sign in: one of the panel's own, or the first one.
 priv fn page_to_open(next: str) -> html.Url {
     let path = next[0..next.find("?") ?? next.len()]
+    if path == "$PANEL/account" { return link("/account", []) }
     for s in sections() {
         if path == "$PANEL${s.0}" || path == "$PANEL${s.0}/edit" { return html.Url.parse_local(next) ?? link("/", []) }
     }
@@ -161,43 +163,56 @@ priv fn page_to_open(next: str) -> html.Url {
 
 priv fn sign_in(gw: Gateway, mut conn: Conn, r: Request, form: Form) needs { Io } {
     let next = page_to_open(query_value(form.raw, "next"))
-    if gw.options.admin_token.is_empty() { return go(mut conn, next, []) }
-    if !std.crypto.ct_eq(hash_secret(form.text("token")), hash_secret(gw.options.admin_token)) {
-        return send_page(mut conn, 401, "Sign in", LOGIN, sign_in_page(next.as_str().to_owned(), "That is not the admin token.", ""), [])
+    let name = ascii_lower(form.text("username"))
+    let user = gw.user_by_name(name)
+    if gw.refuse_password(name, user, form.secret("password")) is .Some(no) {
+        return send_page(mut conn, no.0, "Sign in", LOGIN, front_page(gw, next.as_str().to_owned(), name, no.1, ""), Viewer {})
     }
-    let secret = random_text(43) ?? return send_page(mut conn, 500, "Sign in", LOGIN, sign_in_page("", "The system gave no random numbers. Try again.", ""), [])
-    let now = std.sys.Clock.now()
-    gw.sessions.with { mut all =>
-        all.retain { s => s.until > now }
-        // The oldest make room, so that signing in often cannot fill the memory.
-        let extra = (all.len() + 1).saturating_sub(MAX_SESSIONS)
-        let i: u64 = 0
-        all.retain { _ => i += 1; i > extra }
-        all.push(Session { hash: hash_secret(secret), until: now + SESSION_SECONDS * 1_000_000_000 })
-    }
+    if user is .Some(u) { let_in(gw, mut conn, r, u, next) }
+}
+
+priv fn let_in(gw: Gateway, mut conn: Conn, r: Request, u: User, next: html.Url) needs { Io } {
+    let secret = gw.start_session(u) ?? return send_page(mut conn, 500, "Sign in", LOGIN, front_page(gw, "", u.name, "The system gave no random numbers. Try again.", ""), Viewer {})
     // Behind a proxy with TLS the cookie must never go out without it.
     let secure = if r.header("x-forwarded-proto") == "https" { "; Secure" } else { "" }
     go(mut conn, next, [("Set-Cookie", "$SESSION_COOKIE=$secret; Path=$PANEL; Max-Age=$SESSION_SECONDS; HttpOnly; SameSite=Strict$secure")])
 }
 
-priv fn sign_out(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
-    let hash = hash_secret(cookie_value(r.header("cookie"), SESSION_COOKIE))
-    gw.sessions.with { mut all => all.retain { s => s.hash != hash } }
-    go(mut conn, link(LOGIN, [("done", "signed-out")]), [("Set-Cookie", "$SESSION_COOKIE=; Path=$PANEL; Max-Age=0; HttpOnly; SameSite=Strict")])
+priv const NO_SIGNUP: str = "Sign-up is closed. Ask an admin for an account."
+
+/// Makes an account and signs its owner in. The first is an admin, and [[panel_off]] lets only this
+/// machine make it. Nobody chooses their role: after that they are members, if sign-up is on at all.
+priv fn sign_up(gw: Gateway, mut conn: Conn, r: Request, form: Form) needs { Io, std.sys.Fs } {
+    let name = form.text("username")
+    let plain = form.secret("password")
+    let first = !gw.has_users()
+    if !gw.may_sign_up() { return send_page(mut conn, 403, "Sign up", LOGIN, front_page(gw, "", "", NO_SIGNUP, ""), Viewer {}) }
+    let again: (u16, str) = try {
+        check_new_password(check_user_name(name)?, plain)?
+        let now = std.sys.Clock.now()
+        let wait: str = gw.door.with { mut d => d.begin_signup(now) }
+        if wait.is_empty() {
+            defer gw.door.with { mut d => d.checking = d.checking.saturating_sub(1) }
+            let u = make_user(name, if first { .Admin } else { .Member }, plain)?
+            let taken: str = gw.db.with { mut db =>
+                if !first { insert_user(mut db, u)? } else if insert_first_user(mut db, u)? { "" } else { "Somebody else was faster. Reload the page." }
+            }
+            if taken.is_empty() {
+                gw.reload()?
+                return let_in(gw, mut conn, r, u, link("/", []))
+            }
+            (400, taken)
+        } else { (429, wait) }
+    } catch {
+        BadRequest { message } => (400, message),
+        _ => (500, "The database could not be written. Try again."),
+    }
+    send_page(mut conn, again.0, "Sign up", LOGIN, signup_page(gw, name, again.1), Viewer {})
 }
 
-/// The login page. The user name is there for password managers, which file a secret under one.
-priv fn sign_in_page(next: str, wrong: str, said: str) -> html.Html {
-    html"""
-        <div class="sign-in"><img src="/backstage/logo.svg" alt="" width="52" height="52"><h1>Sign in to Blood gateway</h1>
-        <p>Manage keys, providers and spending.</p>
-        <form class="card" method="post" action="/backstage/login">${notice("bad", wrong)}${notice("good", said)}${hidden("next", next)}
-        <input name="username" value="admin" autocomplete="username" hidden>
-        <label class="field" for="token"><span>Admin token</span></label>
-        <div class="secret"><input id="token" name="token" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="none" required autofocus><button type="button" data-reveal="token" aria-pressed="false">Show</button></div>
-        <button class="strong">Sign in</button></form>
-        <details class="fold"><summary>Where is my token?</summary><p>It is the value of <code>GATEWAY_ADMIN_TOKEN</code> that the gateway was started with. To change it, start the gateway again with another one.</p></details></div>
-        """
+priv fn sign_out(gw: Gateway, mut conn: Conn, who: Viewer) needs { Io } {
+    gw.door.with { mut d => d.sessions.retain { s => s.hash != who.session } }
+    go(mut conn, link(LOGIN, [("done", "signed-out")]), [("Set-Cookie", "$SESSION_COOKIE=; Path=$PANEL; Max-Age=0; HttpOnly; SameSite=Strict")])
 }
 
 // Sending
@@ -212,13 +227,13 @@ priv fn send_file(mut conn: Conn, kind: str, text: str) needs { Io } {
     let _ = conn.respond(200, [("Content-Type", kind.clone()), ("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff")], text)
 }
 
-priv fn send_page(mut conn: Conn, status: u16, title: str, here: str, main: html.Html, more: Vec<(str, str)>) needs { Io } {
-    let headers = more.clone()
+priv fn send_page(mut conn: Conn, status: u16, title: str, here: str, main: html.Html, who: Viewer) needs { Io } {
+    let headers: Vec<(str, str)> = []
     headers.push(("Content-Type", "text/html; charset=utf-8"))
     // Pages show spend, and once a new key. They are not for any cache.
     headers.push(("Cache-Control", "no-store"))
     headers.push(("X-Content-Type-Options", "nosniff"))
     headers.push(("Referrer-Policy", "same-origin"))
     headers.push(("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"))
-    let _ = conn.respond(status, headers, document(title, here, main))
+    let _ = conn.respond(status, headers, document(title, here, main, who))
 }

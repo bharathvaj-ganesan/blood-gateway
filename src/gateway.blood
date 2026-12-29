@@ -4,6 +4,7 @@ namespace blood_gateway
 pub struct Snapshot {
     pub config: Config,
     pub keys: Vec<ApiKey>,
+    pub users: Vec<User>,
     pub revision: str,
 }
 
@@ -11,6 +12,8 @@ pub struct Options {
     pub addr: std.sys.SocketAddr,
     pub db_path: str,
     pub admin_token: str,
+    /// Whether people may make their own account, as members, once there is an admin.
+    pub signups: bool,
     /// What provider keys in the database are encrypted with, or `""`.
     pub secret_key: str,
     /// Environment variables, for provider keys.
@@ -41,8 +44,8 @@ pub struct Gateway {
     pub turn: std.sync.Atomic<u64>,
     /// The certificates this machine trusts, once they are needed.
     pub roots: std.sync.Mutex<Vec<std.sync.Shared<tls.TrustStore>>>,
-    /// Browsers signed in to the panel.
-    pub sessions: std.sync.Mutex<Vec<Session>>,
+    /// Who is signed in to the panel.
+    pub door: std.sync.Mutex<Door>,
     /// 0 while serving. Then the time at which running streams are cut, on the monotonic clock.
     pub stop_at: std.sync.Atomic<u64>,
 }
@@ -83,15 +86,15 @@ pub fn Gateway.new(move options: Options, move snapshot: Snapshot, move live: Li
         loops: move loops,
         turn: std.sync.Atomic.new(0),
         roots: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<tls.TrustStore>>()),
-        sessions: std.sync.Mutex.new([]),
+        door: std.sync.Mutex.new(Door {}),
         stop_at: std.sync.Atomic.new(0),
         options,
     }
 }
 
 pub fn Gateway.close(move gw: Gateway) needs { Io, std.sys.Fs } {
-    let Gateway { snapshot, live, prices, db, rows, conns, loops, roots, sessions, .. } = move gw
-    let _ = std.sync.Mutex.into_inner(move sessions)
+    let Gateway { snapshot, live, prices, db, rows, conns, loops, roots, door, .. } = move gw
+    let _ = std.sync.Mutex.into_inner(move door)
     let _ = std.sync.Mutex.into_inner(move snapshot)
     let _ = std.sync.Mutex.into_inner(move live)
     let _ = std.sync.Mutex.into_inner(move prices)

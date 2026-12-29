@@ -155,7 +155,7 @@ pub fn recipe_steps(app: str, id: str, x: Sample) -> html.Html {
     html"<ol class='steps'>$steps</ol>"
 }
 
-priv fn connect_page(gw: Gateway, r: Request) -> Answer {
+priv fn connect_page(gw: Gateway, r: Request, who: Viewer) -> Answer {
     let model = query_value(r.query, "model").trim()
     if model.is_empty() { model = gw.example_model() }
     let app = query_value(r.query, "app")
@@ -165,7 +165,7 @@ priv fn connect_page(gw: Gateway, r: Request) -> Answer {
     shown("Connect", "/connect", html"""
         ${heading("Connect", "Pick an app, then copy each step.", html"<form class='filters' method='get' action='/backstage/connect'>${hidden("app", app)}<input name='model' value='$model' list='models' aria-label='Model' placeholder='Model'><button>Use this model</button></form>")}
         ${suggestions("models", gw.suggested_names())}<div class="apps">$cards</div>
-        <p>Put a key in place of <code>your-gateway-key</code>. The gateway shows a key only when you <a href="/backstage/keys/edit">create it</a>.</p>
+        <p>Put a key in place of <code>your-gateway-key</code>. ${if who.is_admin() { html"The gateway shows a key only when you <a href='/backstage/keys/edit'>create it</a>." } else { html"An admin gave it to you, or can make a new one." }}</p>
         ${recipe_steps(app, "step", Sample { base: base_url(gw, r), key: "your-gateway-key", model: model.clone() })}
         """)
 }
