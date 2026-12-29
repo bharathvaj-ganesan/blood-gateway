@@ -15,7 +15,10 @@ pub struct Options {
     pub secret_key: str,
     /// Environment variables, for provider keys.
     pub env: Vec<(str, str)>,
+    /// Threads for the short parts of requests.
     pub workers: u64,
+    /// Client connections open at the same time.
+    pub connections: u64,
     /// Whether to fetch list prices from models.dev.
     pub catalog: bool,
 }
@@ -29,8 +32,15 @@ pub struct Gateway {
     pub db: std.sync.Mutex<bsqlite.Database>,
     /// Finished requests on their way to the log.
     pub rows: std.sync.Channel<RequestRow>,
-    /// Accepted connections waiting for a worker.
-    pub conns: std.sync.Channel<std.os.Fd>,
+    /// What waits for a worker.
+    pub conns: std.sync.Channel<Work>,
+    /// Client connections open now: with a worker, with a loop, or waiting for one.
+    pub open: std.sync.Atomic<u64>,
+    pub loops: Vec<Loop>,
+    /// Counts requests given to loops, to choose the next loop.
+    pub turn: std.sync.Atomic<u64>,
+    /// The certificates this machine trusts, once they are needed.
+    pub roots: std.sync.Mutex<Vec<std.sync.Shared<tls.TrustStore>>>,
     /// Browsers signed in to the panel.
     pub sessions: std.sync.Mutex<Vec<Session>>,
     /// 0 while serving. Then the time at which running streams are cut, on the monotonic clock.
@@ -39,29 +49,75 @@ pub struct Gateway {
 
 pub const LOG_QUEUE: u64 = 10_000
 
+/// What a worker is asked to do.
+pub enum Work {
+    /// Serve a new connection.
+    New { fd: std.os.Fd },
+    /// Go on with a connection whose last answer a loop finished.
+    Kept { conn: Conn },
+    /// Read the next request, which has begun to arrive.
+    Again { conn: Conn },
+    /// Go on with a request after a wait.
+    Back { flight: Flight, landing: Landing },
+}
+
+/// What a wait led to.
+pub enum Landing {
+    Rested,
+    Failed { failure: Failure },
+    /// The whole answer, to be translated.
+    Collected { body: Vec<u8> },
+}
+
 pub fn Gateway.new(move options: Options, move snapshot: Snapshot, move live: Live, move prices: Map<str, Price>, move db: bsqlite.Database) -> Gateway {
+    let loops = Vec.new_linear<Loop>()
+    for _ in 0..LOOPS { loops.push_linear(Loop.new()) }
     Gateway {
         snapshot: std.sync.Mutex.new(move snapshot),
         live: std.sync.Mutex.new(move live),
         prices: std.sync.Mutex.new(move prices),
         db: std.sync.Mutex.new(move db),
         rows: std.sync.Channel.new(LOG_QUEUE),
-        conns: std.sync.Channel.new(options.workers),
+        conns: std.sync.Channel.unbounded(),
+        open: std.sync.Atomic.new(0),
+        loops: move loops,
+        turn: std.sync.Atomic.new(0),
+        roots: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<tls.TrustStore>>()),
         sessions: std.sync.Mutex.new([]),
         stop_at: std.sync.Atomic.new(0),
         options,
     }
 }
 
-pub fn Gateway.close(move gw: Gateway) needs { std.sys.Net, std.sys.Fs } {
-    let Gateway { snapshot, live, prices, db, rows, conns, sessions, .. } = move gw
+pub fn Gateway.close(move gw: Gateway) needs { Io, std.sys.Fs } {
+    let Gateway { snapshot, live, prices, db, rows, conns, loops, roots, sessions, .. } = move gw
     let _ = std.sync.Mutex.into_inner(move sessions)
     let _ = std.sync.Mutex.into_inner(move snapshot)
     let _ = std.sync.Mutex.into_inner(move live)
     let _ = std.sync.Mutex.into_inner(move prices)
     bsqlite.Database.close(std.sync.Mutex.into_inner(move db))
     let _ = std.sync.Channel.into_vec(move rows)
-    std.sync.Channel.close_drain(move conns) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move conns) { move w => w.discard() }
+    Vec.drain_with(move loops) { move l => l.drop() }
+    Vec.drain_with(std.sync.Mutex.into_inner(move roots)) { move r => std.sync.Shared.release(move r) }
+}
+
+priv fn Work.discard(move w: Work) needs { std.sys.Net, std.sys.Poll } {
+    match move w {
+        .New { fd } => std.sys.Net.close_quiet(move fd),
+        .Kept { conn } => conn.drop(),
+        .Again { conn } => conn.drop(),
+        .Back { flight, .. } => { let Flight { conn, .. } = move flight; conn.drop() },
+    }
+}
+
+/// Gives work to the workers. Only new connections are ever turned away for want of room.
+pub fn Gateway.give_back(gw: Gateway, move w: Work) needs { std.sys.Net, std.sys.Poll } {
+    match move gw.conns.send(move w) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => item.discard(),
+        .Err(.Closed { item }) => item.discard(),
+    }
 }
 
 pub fn Gateway.stopping(gw: Gateway) -> bool { gw.stop_at.load(.Acquire) != 0 }

@@ -5,28 +5,94 @@ namespace blood_gateway
 priv const IDLE_SLICE_NS: u64 = 100_000_000
 priv const IDLE_SLICES: u64 = 50
 
-/// Serves one connection until it closes.
-pub fn serve_connection(gw: Gateway, move fd: std.os.Fd) needs { Io, std.sys.Fs } {
-    let sock = try { http.Socket.from_fd(move fd)? } catch { std.sys.IoError { .. } => return }
-    let conn = Conn.new(move sock)
-    defer Conn.close(move conn)
-    while conn.next_request() is .Some(r) {
-        // Others are waiting for a worker, so this client does not keep one to itself.
-        if gw.stopping() || gw.conns.len() > 0 { conn.keep_alive = false }
-        handle(gw, mut conn, r)
-        if !conn.keep_alive { return }
-        // Between requests the worker is lent, not given: it leaves as soon as someone else waits.
-        let quiet: u64 = 0
-        loop {
-            let .Some(ready) = conn.wait_idle(IDLE_SLICE_NS) else { return }
-            if ready { break }
-            quiet += 1
-            if quiet >= IDLE_SLICES || gw.conns.len() > 0 || gw.stopping() { return }
-        }
+/// Does one piece of work. What it waits for longest, a provider, it leaves to a loop.
+pub fn Gateway.attend(gw: Gateway, move w: Work) needs { Io, std.sys.Fs } {
+    match move w {
+        .New { fd } => serve_next(gw, Conn.new(move fd)),
+        .Kept { conn } => { conn.queued = false; stay(gw, move conn) },
+        .Again { conn } => serve_next(gw, move conn),
+        .Back { flight, landing } => if fly(gw, move flight, .Some(move landing)) is .Some(conn) { stay(gw, move conn) },
     }
 }
 
-priv fn handle(gw: Gateway, mut conn: Conn, r: Request) needs { Io, std.sys.Fs } {
+/// Serves requests until the connection closes or a loop takes it.
+priv fn serve_next(gw: Gateway, move conn: Conn) needs { Io, std.sys.Fs } {
+    let .Some(r) = conn.next_request() else { return gw.hang_up(move conn) }
+    // Others are waiting for a worker, so this client does not keep one to itself.
+    if gw.stopping() || gw.conns.len() > 0 { conn.keep_alive = false }
+    match handle(gw, mut conn, r) {
+        .Some(plan) => if fly(gw, Flight.new(move conn, move plan), .None) is .Some(after) { stay(gw, move after) },
+        .None => stay(gw, move conn),
+    }
+}
+
+/// Waits for the next request on a connection. The worker is lent, not given: it leaves as soon as
+/// someone else waits.
+priv fn stay(gw: Gateway, move conn: Conn) needs { Io } {
+    let quiet: u64 = 0
+    while conn.keep_alive && !gw.stopping() {
+        let .Some(ready) = conn.wait_idle(IDLE_SLICE_NS) else { break }
+        if ready { return gw.give_back(.Again { conn: move conn }) }
+        quiet += 1
+        if quiet >= IDLE_SLICES || gw.conns.len() > 0 { break }
+    }
+    gw.hang_up(move conn)
+}
+
+priv fn Gateway.hang_up(gw: Gateway, move conn: Conn) needs { Io } {
+    conn.close()
+    let _ = gw.open.fetch_sub(1, .AcqRel)
+}
+
+/// Takes a request on until it has to wait, and gives it to a loop then. Returns the connection
+/// when the request is over.
+priv fn fly(gw: Gateway, move flight: Flight, move landing: Option<Landing>) -> Option<Conn> needs { Io } {
+    let f = move flight
+    f.conn.queued = false
+    let failure: Option<Failure> = .None
+    let landed = match move landing {
+        .None | .Some(.Rested) => false,
+        .Some(.Failed { failure: e }) => { failure = .Some(e); true },
+        .Some(.Collected { body }) => { failure = try { f.give_whole(body)?; .None } catch { e => .Some(e) }; true },
+    }
+    if landed { if f.landed(gw, failure) { return .Some(f.end(gw)) } }
+    match f.next(gw) {
+        .Ask { request } => { gw.hand_over(move f, .Ask { request: move request }); .None },
+        .Pause { until } => { gw.hand_over(move f, .Pause { until }); .None },
+        .Over => .Some(f.end(gw)),
+    }
+}
+
+/// Settles a request and gives back its connection.
+pub fn Flight.end(move f: Flight, gw: Gateway) -> Conn needs { Io } {
+    let Flight { conn, call, last, .. } = move f
+    settle(gw, mut conn, mut call, last)
+    conn
+}
+
+/// Answers a request, or returns what to ask a provider for.
+priv fn handle(gw: Gateway, mut conn: Conn, r: Request) -> Option<Plan> needs { Io, std.sys.Fs } {
+    if r.path.starts_with("/") {
+        if r.method == "POST" {
+            match r.path {
+                "/v1/chat/completions" => return chat(gw, mut conn, r, .OpenAi),
+                "/v1/messages" => return chat(gw, mut conn, r, .Anthropic),
+                "/v1/embeddings" => return embeddings(gw, mut conn, r),
+                _ => (),
+            }
+        }
+        if is_passthrough(r.path) { return passthrough(gw, mut conn, r) }
+    }
+    answer(gw, mut conn, r)
+    .None
+}
+
+priv fn is_passthrough(path: str) -> bool {
+    !(path == "/health" || path == "/" || path == "/backstage" || path.starts_with("/backstage/") || path.starts_with("/v1/"))
+}
+
+/// Answers what needs no provider.
+priv fn answer(gw: Gateway, mut conn: Conn, r: Request) needs { Io, std.sys.Fs } {
     // `OPTIONS *` and `CONNECT host:port` name no path.
     if !r.path.starts_with("/") { return not_found(mut conn, .OpenAi, "no such route") }
     let post = r.method == "POST"
@@ -34,17 +100,15 @@ priv fn handle(gw: Gateway, mut conn: Conn, r: Request) needs { Io, std.sys.Fs }
     match r.path {
         "/health" => reply_json(mut conn, 200, "{\"status\":\"ok\"}"),
         "/" | "/backstage" => { let _ = conn.respond(302, [("Location", "/backstage/")], "") },
-        "/v1/chat/completions" => if post { chat(gw, mut conn, r, .OpenAi) } else { wrong_method(mut conn, r, "POST") },
-        "/v1/messages" => if post { chat(gw, mut conn, r, .Anthropic) } else { wrong_method(mut conn, r, "POST") },
+        "/v1/chat/completions" => wrong_method(mut conn, r, "POST"),
+        "/v1/messages" => wrong_method(mut conn, r, "POST"),
         "/v1/messages/count_tokens" => if post { count_tokens(gw, mut conn, r) } else { wrong_method(mut conn, r, "POST") },
-        "/v1/embeddings" => if post { embeddings(gw, mut conn, r) } else { wrong_method(mut conn, r, "POST") },
+        "/v1/embeddings" => wrong_method(mut conn, r, "POST"),
         "/v1/models" => if get { models(gw, mut conn, r) } else { wrong_method(mut conn, r, "GET") },
         _ => if r.path.starts_with("/backstage/") {
             admin(gw, mut conn, r)
-        } else if r.path.starts_with("/v1/") {
-            unknown_v1(mut conn, r)
         } else {
-            passthrough(gw, mut conn, r)
+            unknown_v1(mut conn, r)
         },
     }
 }
@@ -155,9 +219,9 @@ priv fn as_refusal(e: BadRequest) -> Refusal { refuse(400, "invalid_request_erro
 
 // The unified API
 
-priv fn chat(gw: Gateway, mut conn: Conn, r: Request, format: Kind) needs { Io } {
+priv fn chat(gw: Gateway, mut conn: Conn, r: Request, format: Kind) -> Option<Plan> needs { Io } {
     let call = Call.new("unified", format, r)
-    let outcome: Option<Failure> = try {
+    let next: (Job, Vec<Route>) = try {
         let key = gw.authenticate(mut call, r, false)?
         let body = gw.take_body(mut conn, mut call, r, key)?
         let size = body.len()
@@ -171,9 +235,10 @@ priv fn chat(gw: Gateway, mut conn: Conn, r: Request, format: Kind) needs { Io }
         if !key.allows(to.names) { fail not_allowed(key, to.name) }
         gw.admit(mut call, key, request.max_tokens, to.chain[0].targets)?
         call.body = move body
-        gw.run(mut conn, mut call, Job.Chat { request }, to.chain)
-    } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
-    settle(gw, mut conn, mut call, outcome)
+        (Job.Chat { request }, to.chain)
+    } catch { refusal => { answer_refusal(gw, mut conn, mut call, refusal); return .None } }
+    let (job, chain) = move next
+    .Some(Plan { call, job, chain })
 }
 
 priv fn model_in(body: [u8]) -> str fails { Refusal } {
@@ -183,9 +248,9 @@ priv fn model_in(body: [u8]) -> str fails { Refusal } {
     model
 }
 
-priv fn embeddings(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
+priv fn embeddings(gw: Gateway, mut conn: Conn, r: Request) -> Option<Plan> needs { Io } {
     let call = Call.new("unified", .OpenAi, r)
-    let outcome: Option<Failure> = try {
+    let next: (Job, Vec<Route>) = try {
         let key = gw.authenticate(mut call, r, false)?
         let body = gw.take_body(mut conn, mut call, r, key)?
         let model = model_in(body)?
@@ -194,9 +259,10 @@ priv fn embeddings(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
         if !key.allows(to.names) { fail not_allowed(key, to.name) }
         gw.admit(mut call, key, .Some(0), to.chain[0].targets)?
         call.body = move body
-        gw.run(mut conn, mut call, Job.Embed { model }, to.chain)
-    } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
-    settle(gw, mut conn, mut call, outcome)
+        (Job.Embed { model }, to.chain)
+    } catch { refusal => { answer_refusal(gw, mut conn, mut call, refusal); return .None } }
+    let (job, chain) = move next
+    .Some(Plan { call, job, chain })
 }
 
 /// Sizes a prompt, as Claude Code asks for. Anthropic counts for its own models; for others the
@@ -284,7 +350,7 @@ priv const FORWARDED: [str; 9] = [
     "user-agent", "idempotency-key",
 ]
 
-priv fn passthrough(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
+priv fn passthrough(gw: Gateway, mut conn: Conn, r: Request) -> Option<Plan> needs { Io } {
     let slash = r.path.find_from("/", 1) ?? r.path.len()
     let name = r.path[1..slash].clone()
     let path = if slash < r.path.len() { r.path[slash + 1..r.path.len()].clone() } else { "" }
@@ -295,15 +361,17 @@ priv fn passthrough(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
         for word in ["chat", "completions", "messages", "embeddings", "models", "responses"] {
             if name == word {
                 let host = r.header("host")
-                return not_found(mut conn, if name == "messages" { .Anthropic } else { .OpenAi }, "no route ${r.path}; did you mean /v1${r.path}? Set your library's base URL to http://$host/v1 (OpenAI) or http://$host (Anthropic)")
+                not_found(mut conn, if name == "messages" { .Anthropic } else { .OpenAi }, "no route ${r.path}; did you mean /v1${r.path}? Set your library's base URL to http://$host/v1 (OpenAI) or http://$host (Anthropic)")
+                return .None
             }
         }
-        return not_found(mut conn, .OpenAi, "no provider named ${quoted(name)}; the unified API is under /v1/, and a provider's own API under /{provider}/")
+        not_found(mut conn, .OpenAi, "no provider named ${quoted(name)}; the unified API is under /v1/, and a provider's own API under /{provider}/")
+        return .None
     }
-    if path.starts_with("v1/v1/") { let _ = doubled_v1(mut conn, r, path[3..path.len()]); return }
+    if path.starts_with("v1/v1/") { let _ = doubled_v1(mut conn, r, path[3..path.len()]); return .None }
     let (pi, kind) = p
     let call = Call.new("passthrough", kind, r)
-    let outcome: Option<Failure> = try {
+    let next: (Job, Vec<Route>) = try {
         let key = gw.authenticate(mut call, r, kind is .Gemini)?
         let low = ascii_lower(r.path)
         if low.contains("/../") || low.ends_with("/..") || low.contains("%2e") || low.contains("%2f") {
@@ -338,9 +406,10 @@ priv fn passthrough(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
         }
         let base = if to.0.targets.len() > 0 { to.0.targets[0].target.base_url.clone() } else { "" }
         call.body = move body
-        gw.run(mut conn, mut call, Job.Pass { method: method_of(r.method), target: join_url(base, path, r.query, kind), headers, kind }, [to.0])
-    } catch { refusal => return answer_refusal(gw, mut conn, mut call, refusal) }
-    settle(gw, mut conn, mut call, outcome)
+        (Job.Pass { method: method_of(r.method), target: join_url(base, path, r.query, kind), headers, kind }, [to.0])
+    } catch { refusal => { answer_refusal(gw, mut conn, mut call, refusal); return .None } }
+    let (job, chain) = move next
+    .Some(Plan { call, job, chain })
 }
 
 priv fn method_of(name: str) -> http.Method {

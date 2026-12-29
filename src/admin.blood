@@ -210,6 +210,7 @@ priv fn overview(gw: Gateway) -> str needs { std.sys.Clock, std.sys.Fs } fails {
 priv fn metrics_text(gw: Gateway) -> str {
     let queued = gw.rows.len()
     let waiting = gw.conns.len()
+    let connected = gw.open.load(.Acquire)
     gw.live.with { mut l =>
         let names = l.counts.keys()
         names.sort()
@@ -226,6 +227,7 @@ priv fn metrics_text(gw: Gateway) -> str {
         out.push("# TYPE gateway_body_bytes_held gauge\ngateway_body_bytes_held ${l.body_bytes}\n")
         out.push("# TYPE gateway_log_rows_queued gauge\ngateway_log_rows_queued $queued\n")
         out.push("# TYPE gateway_connections_waiting gauge\ngateway_connections_waiting $waiting\n")
+        out.push("# TYPE gateway_connections_open gauge\ngateway_connections_open $connected\n")
         out
     }
 }

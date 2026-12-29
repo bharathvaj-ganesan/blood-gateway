@@ -1,0 +1,365 @@
+/// The loops: a few threads that wait for providers on behalf of every request.
+///
+/// A worker gives a loop a request to send, or a pause to sit out. The loop owns the flight from
+/// then on. It passes a stream to the client itself, and gives anything else back to the workers:
+/// a whole document to translate, or a failure to try again after. Nothing here may block, because
+/// each loop has many requests.
+///
+/// `http.ClientReactorCore` owns the event queue and watches the providers' sockets. Clients'
+/// sockets are not in that queue. They are written to at once, which nearly always succeeds. When
+/// one is full, the loop tries again shortly and reads no more from that provider until it is empty.
+namespace blood_gateway
+
+pub const LOOPS: u64 = 4
+
+priv const READ_BYTES_AT_ONCE: u64 = 16_384
+/// How soon a full client socket is tried again: at first, and at most.
+priv const RETRY_FIRST_NS: u64 = 1_000_000
+priv const RETRY_MOST_NS: u64 = 50_000_000
+
+/// What a worker asks a loop to do with a flight.
+pub enum Errand { Ask { request: http.PreparedOpen }, Pause { until: u64 } }
+
+pub struct Order { pub flight: Flight, pub errand: Errand }
+
+/// How workers reach a loop.
+pub struct Loop {
+    pub inbox: std.sync.Channel<Order>,
+    /// Set once the loop runs.
+    waker: std.sync.Mutex<Option<std.sys.Waker>>,
+}
+
+pub fn Loop.new() -> Loop { Loop { inbox: std.sync.Channel.unbounded(), waker: std.sync.Mutex.new(.None) } }
+
+/// Wakes the loop, so that it looks at its inbox.
+pub fn Loop.wake(l: Loop) {
+    // Ringing under the lock could deadlock, so a second handle is taken out of it first.
+    let handle: Option<std.sys.Waker> = l.waker.with { mut w => match w { .Some(k) => .Some(k.share()), .None => .None } }
+    if move handle is .Some(k) { k.wake(); k.release() }
+}
+
+pub fn Loop.drop(move l: Loop) needs { Io } {
+    let Loop { inbox, waker } = move l
+    std.sync.Channel.close_drain(move inbox) { move o => o.discard() }
+    if std.sync.Mutex.into_inner(move waker) is .Some(k) { k.release() }
+}
+
+priv fn Order.discard(move o: Order) needs { std.sys.Net, std.sys.Poll } {
+    let Order { flight, errand } = move o
+    if move errand is .Ask { request } { request.zeroize() }
+    let Flight { conn, .. } = move flight
+    conn.drop()
+}
+
+/// Hands a flight to one of the loops, each in turn.
+pub fn Gateway.hand_over(gw: Gateway, move flight: Flight, move errand: Errand) needs { std.sys.Net, std.sys.Poll } {
+    flight.conn.rest()
+    flight.conn.queued = true
+    let i = gw.turn.fetch_add(1, .Relaxed) % gw.loops.len_linear()
+    match move gw.loops[i].inbox.send(Order { flight: move flight, errand: move errand }) {
+        .Ok(_) => gw.loops[i].wake(),
+        // Not reached: an inbox closes after the last connection does.
+        .Err(.Full { item }) => item.discard(),
+        .Err(.Closed { item }) => item.discard(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// Sitting out the pause before another attempt.
+    Paused,
+    /// Waiting for the head of the provider's answer.
+    Asked,
+    /// Waiting for more of its body.
+    Reading,
+    /// Waiting for the client to take what was written.
+    Stalled,
+}
+
+/// One flight in a loop.
+priv struct Seat {
+    flight: Flight,
+    stage: Stage,
+    /// When to look at this seat again even if nothing happens.
+    due: u64,
+    /// The end of a pause.
+    wake_at: u64 = 0,
+    ticket: http.ReactorTicket = http.ReactorTicket { slot: 0, gen: 0 },
+    answer: Option<Relay> = .None,
+    body: Option<http.BodyHandle> = .None,
+    /// Why the loop gave up on a provider that has not answered.
+    verdict: Option<Failure> = .None,
+    /// Everything is written, with this outcome.
+    given: bool = false,
+    outcome: Option<Failure> = .None,
+    stalled_since: u64 = 0,
+    retry_ns: u64 = RETRY_FIRST_NS,
+}
+
+/// What happens to a seat after its turn.
+priv enum Turn {
+    Stay,
+    /// Back to a worker.
+    Leave { landing: Landing },
+    /// The request is complete.
+    Finish,
+}
+
+priv struct Room {
+    core: http.ClientReactorCore,
+    seats: Vec<Option<Seat>>,
+    free: Vec<u64>,
+    /// Seats by the ticket of their request.
+    asked: Map<u64, u64>,
+    taken: u64 = 0,
+    /// The earliest `due` of any seat, or earlier.
+    next_due: u64 = std.u64.MAX,
+}
+
+priv fn key_of(slot: u32, gen: u32) -> u64 { (gen.to_u64() << 32) | slot.to_u64() }
+
+/// Runs one loop until its inbox is closed and its last seat is free.
+pub fn run_loop(gw: Gateway, index: u64) needs { Io } fails { std.sys.IoError } {
+    let core = http.ClientReactorCore.open(client_config(true))?
+    let room = Room { core: move core, seats: Vec.new_linear<Option<Seat>>(), free: [], asked: Map.new() }
+    defer room.leave()
+    let handle = room.core.waker(std.sys.WAKE_TOKEN)?
+    let fresh: Option<std.sys.Waker> = .Some(move handle)
+    let old: Option<std.sys.Waker> = gw.loops[index].waker.with { mut w => std.mem.replace(mut w, std.mem.replace(mut fresh, .None)) }
+    if move old is .Some(k) { k.release() }
+    if move fresh is .Some(k) { k.release() }
+    loop {
+        let open = true
+        loop {
+            match move gw.loops[index].inbox.try_recv() {
+                .Ok(order) => room.admit(gw, move order),
+                .Err(e) => { if e is .Closed { open = false }; break },
+            }
+        }
+        for ev in move room.core.take_events() { room.on_event(gw, move ev) }
+        let now = std.sys.Clock.now()
+        if now >= room.next_due { room.look_around(gw, now) }
+        if !open && room.taken == 0 { return }
+        let wait = if room.core.has_events() { 0 } else { std.num.min(room.next_due.saturating_sub(std.sys.Clock.now()), CHECK_NS) }
+        let _ = room.core.poll_once(.Some(wait))?
+    }
+}
+
+/// Closes everything, for a loop that ends or fails.
+priv fn Room.leave(move room: Room) needs { Io } {
+    for i in 0..room.seats.len_linear() { if move std.mem.replace(mut room.seats[i], .None) is .Some(s) { room.abandon(move s) } }
+    let Room { core, seats, .. } = move room
+    Vec.drain_with(move seats) { move s => if move s is .Some(left) { left.drop() } }
+    core.shutdown()
+}
+
+priv fn Room.abandon(mut room: Room, move s: Seat) needs { Io } {
+    if move std.mem.replace(mut s.body, .None) is .Some(b) { room.close_body(move b) }
+    s.drop()
+}
+
+priv fn Seat.drop(move s: Seat) needs { std.sys.Net, std.sys.Poll } {
+    let Seat { flight, body, .. } = move s
+    // Normally closed by now. The handle by itself holds nothing.
+    if move body is .Some(b) { let _ = http.BodyHandle.unpack(http.next_client_issuer(), move b) }
+    let Flight { conn, .. } = move flight
+    conn.drop()
+}
+
+priv fn Room.put(mut room: Room, i: u64, move s: Seat) needs { std.sys.Net, std.sys.Poll } {
+    room.next_due = std.num.min(room.next_due, s.due)
+    if move std.mem.replace(mut room.seats[i], .Some(move s)) is .Some(old) { old.drop() }
+}
+
+/// Gives a new flight a seat and starts its errand.
+priv fn Room.admit(mut room: Room, gw: Gateway, move order: Order) needs { Io } {
+    let Order { flight, errand } = move order
+    let now = std.sys.Clock.now()
+    let i = if room.free.len() > 0 { room.free.pop() ?? 0 } else { room.seats.push_linear(.None); room.seats.len_linear() - 1 }
+    room.taken += 1
+    match move errand {
+        .Pause { until } => room.put(i, Seat { flight: move flight, stage: .Paused, due: std.num.min(until, now + CHECK_NS), wake_at: until }),
+        .Ask { request } => {
+            let ticket = room.core.submit_open(move request, now)
+            room.asked.insert(key_of(ticket.slot, ticket.gen), i)
+            room.put(i, Seat { flight: move flight, stage: .Asked, due: now + CHECK_NS, ticket })
+        },
+    }
+}
+
+/// Does what a seat's turn led to.
+priv fn Room.settle_turn(mut room: Room, gw: Gateway, i: u64, move s: Seat, move turn: Turn) needs { Io } {
+    if turn is .Stay { return room.put(i, move s) }
+    let Seat { flight, body, ticket, outcome, .. } = move s
+    let _ = room.asked.remove(key_of(ticket.slot, ticket.gen))
+    if move body is .Some(b) { room.close_body(move b) }
+    room.free.push(i)
+    room.taken -= 1
+    match move turn {
+        .Leave { landing } => gw.give_back(.Back { flight: move flight, landing: move landing }),
+        _ => {
+            let _ = flight.landed(gw, outcome)
+            gw.give_back(.Kept { conn: flight.end(gw) })
+        },
+    }
+}
+
+/// Takes the seat that a provider's event is for. None when nobody waits for it any more.
+priv fn Room.seat_of(mut room: Room, slot: u32, gen: u32) -> Option<(u64, Seat)> {
+    let .Some(i) = room.asked.lookup(key_of(slot, gen)) else { return .None }
+    match move std.mem.replace(mut room.seats[i], .None) { .Some(s) => .Some((i, move s)), .None => .None }
+}
+
+/// Handles what the provider's side did.
+priv fn Room.on_event(mut room: Room, gw: Gateway, move ev: http.ReactorEvent) needs { Io } {
+    match move ev {
+        .Opened { slot, gen, response } => {
+            let (status, headers, body) = response.into_parts()
+            match move room.seat_of(slot, gen) {
+                .Some((i, s)) => {
+                    let old = std.mem.replace(mut s.body, .Some(move body))
+                    if move old is .Some(b) { room.close_body(move b) }
+                    let turn: Turn = if s.verdict is .Some(why) {
+                        .Leave { landing: .Failed { failure: why.clone() } }
+                    } else {
+                        s.answer = .Some(Relay.begin(gw, mut s.flight, status, headers))
+                        room.go_on(mut s)
+                    }
+                    room.settle_turn(gw, i, move s, move turn)
+                },
+                .None => room.close_body(move body),
+            }
+        },
+        .OpenFailed { slot, gen, err, .. } => if room.seat_of(slot, gen) is .Some((i, s)) {
+            let why = match s.verdict { .Some(v) => v.clone(), .None => transport_failure(err) }
+            room.settle_turn(gw, i, move s, .Leave { landing: .Failed { failure: why } })
+        },
+        .ReadDone { slot, gen, chunk } => if room.seat_of(slot, gen) is .Some((i, s)) {
+            let progress = s.heard(gw, chunk.data, chunk.done)
+            let turn = room.after(mut s, move progress)
+            room.settle_turn(gw, i, move s, move turn)
+        },
+        .ReadFailed { slot, gen, err } => if room.seat_of(slot, gen) is .Some((i, s)) {
+            let progress = s.lost(transport_failure(err))
+            let turn = room.after(mut s, move progress)
+            room.settle_turn(gw, i, move s, move turn)
+        },
+        .Closed { .. } => (),
+    }
+}
+
+/// Ends the connection to the provider at once.
+priv fn Room.close_body(mut room: Room, move body: http.BodyHandle) needs { Io } {
+    let _ = room.core.submit_close(move body, true, std.sys.Clock.now())
+}
+
+priv fn Seat.heard(mut s: Seat, gw: Gateway, data: [u8], done: bool) -> Progress needs { Io } {
+    let .Some(a) = std.mem.replace(mut s.answer, .None) else { return .More }
+    let progress = a.feed(gw, mut s.flight, data, done)
+    s.answer = .Some(move a)
+    progress
+}
+
+priv fn Seat.lost(mut s: Seat, why: Failure) -> Progress needs { Io } {
+    let .Some(a) = std.mem.replace(mut s.answer, .None) else { return .Failed { failure: why.clone() } }
+    let progress = a.stop(mut s.flight, as_cut(why, s.flight.call.committed))
+    s.answer = .Some(move a)
+    progress
+}
+
+priv fn Room.after(mut room: Room, mut s: Seat, move progress: Progress) -> Turn needs { Io } {
+    match move progress {
+        .More => (),
+        .Failed { failure } => return .Leave { landing: .Failed { failure } },
+        .Collected { body } => return .Leave { landing: .Collected { body } },
+        .Given { failure } => { s.given = true; s.outcome = failure },
+    }
+    room.go_on(mut s)
+}
+
+/// Sends what is written, then asks the provider for more.
+priv fn Room.go_on(mut room: Room, mut s: Seat) -> Turn needs { Io } {
+    let now = std.sys.Clock.now()
+    let pushed = s.flight.conn.push()
+    if pushed is .Full {
+        if s.stage is .Stalled {
+            s.retry_ns = std.num.min(s.retry_ns * 2, RETRY_MOST_NS)
+        } else {
+            s.stage = .Stalled
+            s.stalled_since = now
+            s.retry_ns = RETRY_FIRST_NS
+        }
+        s.due = now + s.retry_ns
+        if now - s.stalled_since < WRITE_TIMEOUT_NS { return .Stay }
+    }
+    if !(pushed is .Clear) {
+        // The client is gone, or stopped reading long ago.
+        if s.outcome.is_none() { s.outcome = .Some(client_left()) }
+        s.flight.call.cut_short = true
+        s.flight.conn.keep_alive = false
+        return .Finish
+    }
+    if s.given { return .Finish }
+    if s.stage is .Stalled {
+        // The provider was not read meanwhile, so its silence does not count.
+        if std.mem.replace(mut s.answer, .None) is .Some(a) { a.heard = now; s.answer = .Some(move a) }
+    }
+    s.stage = .Reading
+    s.due = now + CHECK_NS
+    let asked = match s.body { .Some(b) => room.core.submit_read(b, READ_BYTES_AT_ONCE, now), .None => Result<(), http.ClientError>.Ok(()) }
+    if asked is .Err(e) {
+        let progress = s.lost(transport_failure(e))
+        return room.after(mut s, move progress)
+    }
+    .Stay
+}
+
+/// Looks at every seat that is due.
+priv fn Room.look_around(mut room: Room, gw: Gateway, now: u64) needs { Io } {
+    room.next_due = std.u64.MAX
+    for i in 0..room.seats.len_linear() {
+        let .Some(s) = std.mem.replace(mut room.seats[i], .None) else { continue }
+        let turn: Turn = if s.due > now { .Stay } else { room.check(gw, mut s, now) }
+        room.settle_turn(gw, i, move s, move turn)
+    }
+}
+
+priv fn Room.check(mut room: Room, gw: Gateway, mut s: Seat, now: u64) -> Turn needs { Io } {
+    match s.stage {
+        .Paused => {
+            if now >= s.wake_at || gw.cut_off() || s.flight.conn.is_gone() { return .Leave { landing: .Rested } }
+            s.due = std.num.min(s.wake_at, now + CHECK_NS)
+            .Stay
+        },
+        .Stalled => room.go_on(mut s),
+        .Asked => {
+            s.due = now + CHECK_NS
+            let why: Option<Failure> = if s.verdict.is_some() { .None } else if s.flight.conn.is_gone() { .Some(client_left()) } else if gw.cut_off() { .Some(restarting()) } else { .None }
+            if why is .Some(e) {
+                s.verdict = .Some(e)
+                // The answer to this is an `OpenFailed` event.
+                let _ = room.core.submit_cancel(s.ticket, now)
+            }
+            .Stay
+        },
+        .Reading => {
+            s.due = now + CHECK_NS
+            let idle_ms = s.flight.deployment().timeouts.idle_ms
+            let overdue = match s.answer { .Some(a) => a.is_overdue(now, idle_ms), .None => false }
+            let why: Option<Failure> = if overdue { .Some(fault(504, .Timeout, "the provider stopped sending")) } else if s.flight.conn.is_gone() { .Some(client_left()) } else if gw.cut_off() { .Some(restarting()) } else { .None }
+            let .Some(e) = why else { return .Stay }
+            // No more is read, so the body can go now.
+            if move std.mem.replace(mut s.body, .None) is .Some(b) { room.close_body(move b) }
+            let progress = s.stop_for(e)
+            room.after(mut s, move progress)
+        },
+    }
+}
+
+/// Like [[Seat.lost]], for a reason of the gateway's own, which is told as it is.
+priv fn Seat.stop_for(mut s: Seat, why: Failure) -> Progress needs { Io } {
+    let .Some(a) = std.mem.replace(mut s.answer, .None) else { return .Failed { failure: why.clone() } }
+    let progress = a.stop(mut s.flight, why)
+    s.answer = .Some(move a)
+    progress
+}

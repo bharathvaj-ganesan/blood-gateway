@@ -86,7 +86,7 @@ To copy a setup to another machine, or keep it in Git, `./blood_gateway config e
 
 ## How it works
 
-![Apps connect to an acceptor, which puts connections in a waiting line for a pool of worker threads. A worker checks the key, finds the route, checks limits, picks a deployment, then calls the provider and streams the answer back, using only state in memory. When a call ends it is priced and queued, and a keeper task writes it to SQLite in batches.](docs/architecture.png)
+![Apps connect to an acceptor, which puts connections in a waiting line for a pool of worker threads. A worker checks the key, finds the route, checks limits and picks a deployment. Then one of four loop threads waits for the provider and streams the answer back. All of it uses only state in memory. When a call ends it is priced and queued, and a keeper task writes it to SQLite in batches.](docs/architecture.png)
 
 Red is the path of a request. It works from memory and never waits for SQLite.
 
@@ -96,11 +96,11 @@ The reasons behind the design are in the [decision records](docs/adr/README.md).
 
 Compared with [tiny-ai-gateway](https://github.com/AshikNesin/tiny-ai-gateway), a similar gateway written in Go that inspired this one.
 
-![Bar charts comparing the two gateways. Of 100, 200, 400 and 1,000 streams opened at once, tiny-ai-gateway finishes all of them. blood-gateway finishes 100, 200, 256 and 256 with its default 128 workers, and 100, 200, 400 and 480 with 240 workers. Memory after starting: 41 MB for tiny-ai-gateway, 14 MB for blood-gateway. Memory with 100 streams open: 49 MB and 26 MB. CPU time per streamed request: 1.2 ms and 0.8 ms. Delay added to a streamed request: 0.2 ms and 0.3 ms.](docs/performance.png)
+![Bar charts comparing the two gateways. Of 100, 200, 400 and 1,000 streams opened at once, both finish all of them. Memory after starting: 39 MB for tiny-ai-gateway, 12 MB for blood-gateway. Memory with 100 streams open: 49 MB and 21 MB. CPU time per streamed request: 1.3 ms and 0.9 ms. Delay added to a streamed request: 0.1 ms and 0.3 ms.](docs/performance.png)
 
-- blood-gateway uses less memory and CPU. tiny-ai-gateway handles far more streams at once.
-- In blood-gateway each open stream takes one worker. As many again wait for a free one, and the rest get a `503`. `GATEWAY_WORKERS` sets the number, up to 240.
-- Measured on one M4 Pro Mac on 29 December 2026, with new databases for the memory figures. The provider was a fake one on the same machine, without TLS. blood-gateway opens a new connection for each request, so a real provider adds a delay that isn't shown here.
+- blood-gateway uses less memory and CPU, and adds slightly more delay. With 1,000 streams open it peaked at 57 MB, and tiny-ai-gateway at 122 MB.
+- Open streams don't hold threads. `GATEWAY_CONNECTIONS` limits how many connections may be open: 4,000 by default, or fewer if the system allows too few open files. `ulimit -n 10000` raises that.
+- Measured on one M4 Pro Mac on 30 December 2026, with new databases for the memory figures. The provider was a fake one on the same machine, without TLS. blood-gateway opens a new connection for each request, so a real provider adds a delay that isn't shown here.
 
 ## License
 

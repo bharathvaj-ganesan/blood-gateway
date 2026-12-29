@@ -1,6 +1,6 @@
 # 0004. A fixed pool of threads, one connection each
 
-- Status: Accepted
+- Status: Superseded by 0013
 - Date: 2026-12-29
 
 ## Problem

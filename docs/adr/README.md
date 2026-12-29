@@ -7,7 +7,7 @@ Each file here records one decision: what the problem was, what was chosen, what
 | [0001](0001-record-decisions.md) | Record decisions in short files | Accepted |
 | [0002](0002-write-it-in-blood.md) | Write the gateway in Blood | Accepted |
 | [0003](0003-one-process-one-sqlite-file.md) | One process and one SQLite file, with requests served from memory | Accepted |
-| [0004](0004-a-fixed-pool-of-threads.md) | A fixed pool of threads, one connection each | Accepted |
+| [0004](0004-a-fixed-pool-of-threads.md) | A fixed pool of threads, one connection each | Superseded by 0013 |
 | [0005](0005-gateway-keys-are-stored-as-hashes.md) | Store only a hash of each gateway key | Accepted |
 | [0006](0006-retry-only-before-the-answer-starts.md) | Retry only before the answer starts | Accepted |
 | [0007](0007-hold-budget-for-running-requests.md) | Hold tokens and budget while a request runs | Accepted |
@@ -16,6 +16,7 @@ Each file here records one decision: what the problem was, what was chosen, what
 | [0010](0010-never-store-prompts-or-answers.md) | Never store prompts or answers | Accepted |
 | [0011](0011-admin-page-on-the-same-port.md) | The admin page shares the port and has one token | Accepted |
 | [0012](0012-a-panel-written-on-the-server.md) | The admin panel is written on the server, in Blood | Accepted |
+| [0013](0013-loops-wait-for-providers.md) | A few loops wait for providers, and workers do the rest | Accepted |
 | [0014](0014-an-admin-may-add-provider-keys-in-the-panel.md) | An admin may add provider keys in the panel | Accepted |
 
 0002 to 0011 were written on 2026-12-29 from the finished code. Their alternatives are the realistic other options, not notes from the time.

@@ -2,9 +2,13 @@
 ///
 /// Heads and chunked bodies are parsed by `pkg/http`. This file decides limits and deadlines. The
 /// body stays unread until the caller has checked who is asking.
+///
+/// The socket never blocks. A worker waits for it, up to a deadline. A loop, which has many
+/// connections, sets `queued`: writing then only adds to `tx`, and [[Conn.push]] sends what the
+/// socket takes.
 namespace blood_gateway
 
-pub bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
+pub bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup }
 
 bundle Wire = { std.sys.Net, std.sys.Poll, std.sys.Clock }
 
@@ -13,8 +17,10 @@ priv const HEAD_TIMEOUT_NS: u64 = 15_000_000_000
 /// How long a body may go without any progress.
 priv const BODY_TIMEOUT_NS: u64 = 30_000_000_000
 /// A client that stops reading is given up on after this long.
-priv const WRITE_TIMEOUT_NS: u64 = 30_000_000_000
+pub const WRITE_TIMEOUT_NS: u64 = 30_000_000_000
 priv const READ_BYTES: u64 = 65_536
+/// A client that waits for an answer rarely sends anything, so little room is made for it.
+priv const PEEK_BYTES: u64 = 512
 /// How much of an unread body is thrown away so that the client sees the refusal and not a reset.
 priv const DRAIN_BYTES: u64 = 67_108_864
 priv const DRAIN_NS: u64 = 2_000_000_000
@@ -49,8 +55,15 @@ pub fn query_value(query: str, name: str) -> str {
 }
 
 pub struct Conn {
-    sock: http.Socket,
+    fd: std.os.Fd,
+    /// The queue a worker waits with: none until it first has to wait, and none in a loop.
+    poll: Vec<std.sys.Poller> = [],
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Output the socket has not taken yet, from `sent` on.
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    /// Writing only adds to `tx`.
+    pub queued: bool = false,
     /// Whether the client reads chunked bodies, which HTTP/1.0 clients do not.
     can_chunk: bool = true,
     pub keep_alive: bool = true,
@@ -62,11 +75,73 @@ pub struct Conn {
     head_only: bool = false,
 }
 
-pub fn Conn.new(move sock: http.Socket) -> Conn { Conn { sock: move sock } }
+/// `fd` must not block, which is how [[std.sys.Net.accept_nonblocking]] returns it.
+pub fn Conn.new(move fd: std.os.Fd) -> Conn { Conn { fd: move fd } }
 
-/// Reads more bytes. Returns false at the end of the stream, on an error, or at the deadline.
+/// What one try at the socket did.
+@derive(Copy, Eq, Show)
+pub enum Pull { Some, Nothing, Gone }
+
+priv fn would_wait(e: std.sys.IoError) -> bool {
+    match e.kind { .WouldBlock => true, .Other(code) => code == std.os.EINTR, _ => false }
+}
+
+/// Takes what has arrived, without waiting.
+priv fn Conn.pull(mut c: Conn, most: u64 = READ_BYTES) -> Pull needs { std.sys.Net } {
+    try { if std.sys.Net.recv_upto(c.fd, mut c.rx, most)? > 0 { .Some } else { .Gone } } catch { e => if would_wait(e) { .Nothing } else { .Gone } }
+}
+
+/// Waits until the socket may be read or written. False at the deadline or on an error.
+priv fn Conn.wait(mut c: Conn, want: std.sys.Interest, deadline: u64) -> bool needs { Wire } {
+    let token = std.sys.Token { raw: 1 }
+    try {
+        if c.poll.len() == 0 {
+            c.poll.push(std.sys.Poll.open()?)
+            std.sys.Poll.register_fd(mut c.poll[0], c.fd.borrow(), token, want)?
+        } else {
+            std.sys.Poll.modify_fd(mut c.poll[0], c.fd.borrow(), token, want)?
+        }
+        let ready: Vec<std.sys.PollEvent> = []
+        http.poll.wait_until(mut c.poll[0], mut ready, .Some(deadline))? is .Ready
+    } catch { _ => false }
+}
+
+/// Gives back what only reading a request needs, before a loop takes the connection. A stream may
+/// run for minutes, and there may be thousands.
+pub fn Conn.rest(mut c: Conn) needs { std.sys.Poll } {
+    if c.rx.len() == 0 { c.rx = std.bytes.Bytes.new() }
+    for i in 0..c.poll.len() { std.sys.Poll.close(mut c.poll[i]) ?? () }
+    c.poll = []
+}
+
+/// Reads more bytes. False at the end of the stream, on an error, or at the deadline.
 priv fn Conn.fill(mut c: Conn, deadline: u64) -> bool needs { Wire } {
-    try { c.sock.read(mut c.rx, READ_BYTES, deadline)? > 0 } catch { _ => false }
+    loop {
+        match c.pull() {
+            .Some => return true,
+            .Gone => return false,
+            .Nothing => if !c.wait(std.sys.Interest.of(.Readable), deadline) { return false },
+        }
+    }
+}
+
+/// What the socket did with the waiting output: took all of it, is full, or broke.
+@derive(Copy, Eq, Show)
+pub enum Push { Clear, Full, Broken }
+
+/// Sends what the socket takes now.
+pub fn Conn.push(mut c: Conn) -> Push needs { std.sys.Net } {
+    while c.sent < c.tx.len() {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(c.fd, c.tx, c.sent)?) } catch { e => {
+            if !would_wait(e) { return .Broken }
+            .None
+        } }
+        let .Some(took) = n else { return .Full }
+        c.sent += took
+    }
+    c.tx.clear()
+    c.sent = 0
+    .Clear
 }
 
 /// The next request, or `None` when the connection is finished.
@@ -120,10 +195,8 @@ priv fn header_pairs(rx: [u8], lines: std.bytes.Span) -> Vec<(str, str)> {
 /// Waits up to `ns` for the first bytes of a next request. `None` means the client hung up.
 pub fn Conn.wait_idle(mut c: Conn, ns: u64) -> Option<bool> needs { Wire } {
     if c.rx.len() > 0 { return .Some(true) }
-    try { if c.sock.read(mut c.rx, READ_BYTES, std.sys.Clock.now() + ns)? > 0 { .Some(true) } else { .None } } catch {
-        std.sys.IoError { kind, .. } => if kind is .TimedOut { .Some(false) } else { .None },
-        _ => .None,
-    }
+    let _ = c.wait(std.sys.Interest.of(.Readable), std.sys.Clock.now() + ns)
+    match c.pull() { .Some => .Some(true), .Nothing => .Some(false), .Gone => .None }
 }
 
 pub enum BodyResult { Whole { body: Vec<u8> }, TooLarge, Broken }
@@ -133,8 +206,7 @@ pub fn Conn.read_body(mut c: Conn, r: Request, max: u64) -> BodyResult needs { W
     if !c.body_waiting { return .Whole { body: [] } }
     if !r.chunked && r.content_length > max { return .TooLarge }
     if r.expect_continue && c.rx.len() == 0 {
-        let sent = try { c.sock.write_all("HTTP/1.1 100 Continue\r\n\r\n", std.sys.Clock.now() + WRITE_TIMEOUT_NS)?; true } catch { _ => false }
-        if !sent { return c.broken() }
+        if !c.send("HTTP/1.1 100 Continue\r\n\r\n") { return c.broken() }
     }
     if !r.chunked {
         while c.rx.len() < r.content_length {
@@ -165,9 +237,22 @@ pub fn Conn.read_body(mut c: Conn, r: Request, max: u64) -> BodyResult needs { W
 priv fn Conn.broken(mut c: Conn) -> BodyResult { c.keep_alive = false; .Broken }
 
 priv fn Conn.send(mut c: Conn, data: [u8]) -> bool needs { Wire } {
-    let ok = try { c.sock.write_all(data, std.sys.Clock.now() + WRITE_TIMEOUT_NS)?; true } catch { _ => false }
-    if !ok { c.keep_alive = false }
-    ok
+    c.tx.push_bytes(data)
+    c.queued || c.flush()
+}
+
+/// Sends all waiting output, waiting for the client if it must.
+priv fn Conn.flush(mut c: Conn) -> bool needs { Wire } {
+    let deadline = std.sys.Clock.now() + WRITE_TIMEOUT_NS
+    loop {
+        match c.push() {
+            .Clear => return true,
+            .Full => if c.wait(std.sys.Interest.of(.Writable), deadline) { continue },
+            .Broken => (),
+        }
+        c.keep_alive = false
+        return false
+    }
 }
 
 priv fn Conn.head(c: Conn, status: u16, headers: Vec<(str, str)>) -> std.bytes.Bytes {
@@ -224,14 +309,10 @@ pub fn Conn.end_stream(mut c: Conn) -> bool needs { Wire } {
     if c.can_chunk && !c.head_only { c.send("0\r\n\r\n") } else { true }
 }
 
-/// Whether the client hung up. Costs about a millisecond when it did not.
-pub fn Conn.is_gone(mut c: Conn) -> bool needs { Wire } {
+/// Whether the client hung up. Does not wait.
+pub fn Conn.is_gone(mut c: Conn) -> bool needs { std.sys.Net } {
     // Bytes of a next request may arrive early. They are kept, up to a limit.
-    if c.rx.len() > READ_BYTES { return false }
-    try { c.sock.read(mut c.rx, READ_BYTES, std.sys.Clock.now() + 1_000_000)? == 0 } catch {
-        std.sys.IoError { kind, .. } => !(kind is .TimedOut),
-        _ => true,
-    }
+    c.rx.len() <= READ_BYTES && c.pull(PEEK_BYTES) is .Gone
 }
 
 pub fn Conn.close(move c: Conn) needs { Wire } {
@@ -245,6 +326,12 @@ pub fn Conn.close(move c: Conn) needs { Wire } {
             seen += c.rx.len()
         }
     }
-    let Conn { sock, .. } = move c
-    http.Socket.close(move sock)
+    c.drop()
+}
+
+/// Closes at once, whatever is still unread.
+pub fn Conn.drop(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    c.rest()
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
 }

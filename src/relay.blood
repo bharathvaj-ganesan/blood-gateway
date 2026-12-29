@@ -1,0 +1,365 @@
+/// What a provider's answer becomes on its way to the client.
+///
+/// An [[Relay]] is given the provider's bytes as they arrive, and writes to the client's
+/// connection. It never waits. An answer that is not a stream is only collected here, and
+/// [[Flight.give_whole]] turns it into the client's format afterwards.
+namespace blood_gateway
+
+priv const MAX_REPLY_BYTES: u64 = 33_554_432
+priv const MAX_ERROR_BYTES: u64 = 65_536
+/// How long to wait for the text of an error.
+priv const ERROR_TEXT_NS: u64 = 5_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum Shape {
+    /// The provider refused. The body says why.
+    Refused,
+    /// One JSON document.
+    Whole,
+    /// A chat stream, translated event by event.
+    Events,
+    /// A provider's own API: the bytes pass unchanged.
+    Copied,
+}
+
+priv struct Translation { decoder: Decoder, encoder: Encoder }
+
+pub struct Relay {
+    shape: Shape,
+    status: u16,
+    headers: Vec<(str, str)>,
+    retry_after: str,
+    /// When the provider last said something useful, and since when there has been an answer.
+    pub heard: u64,
+    since: u64,
+    /// What is kept: all of an error or a document, or the end of a long copied answer.
+    kept: std.bytes.Bytes = std.bytes.Bytes.new(),
+    total: u64 = 0,
+    parser: http.SseParser = http.SseParser.new(),
+    /// Set for `Events`.
+    translation: Option<Translation> = .None,
+    /// A copied answer: whether it is a stream, and whether its events can still be read.
+    events: bool = false,
+    readable: bool = true,
+    usage: Usage = Usage {},
+}
+
+/// How far an answer is.
+pub enum Progress {
+    More,
+    /// The attempt failed before the client got anything.
+    Failed { failure: Failure },
+    /// A whole document, to be translated.
+    Collected { body: Vec<u8> },
+    /// Everything for the client is written. After a failure the answer was cut short.
+    Given { failure: Option<Failure> },
+}
+
+/// The provider's status and headers have arrived.
+pub fn Relay.begin(gw: Gateway, mut f: Flight, status: u16, headers: http.ClientHeaders) -> Relay needs { Io } {
+    let now = std.sys.Clock.now()
+    let a = Relay { shape: .Refused, status, headers: answer_headers(headers), retry_after: headers.get("retry-after") ?? "", heard: now, since: now }
+    if status < 200 || status > 299 { return a }
+    match f.job {
+        .Chat { request } => if request.stream {
+            a.shape = .Events
+            a.translation = .Some(Translation {
+                decoder: Decoder.new(f.deployment().target.kind, request.format, request.include_usage),
+                encoder: Encoder.new(request, f.call.row.id, std.sys.Clock.wall().ns / 1_000_000_000, f.call.input_estimate),
+            })
+        } else {
+            a.shape = .Whole
+        },
+        .Embed { .. } => a.shape = .Whole,
+        .Pass { .. } => {
+            a.shape = .Copied
+            a.events = ascii_lower(headers.get("content-type") ?? "").starts_with("text/event-stream")
+            let shown = a.headers.clone()
+            if a.events { set_header(mut shown, "X-Accel-Buffering", "no") }
+            for h in f.call.headers { set_header(mut shown, h.0, h.1) }
+            f.call.committed = true
+            f.call.first_byte = now
+            let _ = f.conn.start_stream(status, shown)
+            gw.drop_body(mut f.call)
+        },
+    }
+    a
+}
+
+/// Takes the next bytes of the body. `done` says that they are the last.
+pub fn Relay.feed(mut a: Relay, gw: Gateway, mut f: Flight, data: [u8], done: bool) -> Progress needs { Io } {
+    a.total += data.len
+    match a.shape {
+        .Refused => {
+            a.kept.push_bytes(data)
+            if done || a.kept.len() >= MAX_ERROR_BYTES { a.refusal(mut f) } else { .More }
+        },
+        .Whole => {
+            a.heard = std.sys.Clock.now()
+            if a.kept.len() + data.len > MAX_REPLY_BYTES { return .Failed { failure: fault(502, .BadRequest, "the provider's answer is too large") } }
+            a.kept.push_bytes(data)
+            if done { .Collected { body: std.mem.replace(mut a.kept, std.bytes.Bytes.new()).into_vec() } } else { .More }
+        },
+        .Events => a.translate(gw, mut f, data, done),
+        .Copied => {
+            a.heard = std.sys.Clock.now()
+            a.pass_on(mut f, data)
+            if !done { return .More }
+            a.count_copied(mut f)
+            let _ = f.conn.end_stream()
+            .Given { failure: .None }
+        },
+    }
+}
+
+/// The provider's connection broke, or `why` is a reason to stop listening to it.
+pub fn Relay.stop(mut a: Relay, mut f: Flight, why: Failure) -> Progress needs { Io } {
+    match a.shape {
+        // What the provider said is still the best explanation.
+        .Refused => if why.class is .ClientCanceled { .Failed { failure: why.clone() } } else { a.refusal(mut f) },
+        .Whole => .Failed { failure: why.clone() },
+        .Events => {
+            if !f.call.committed { return .Failed { failure: why.clone() } }
+            f.call.cut_short = true
+            f.conn.keep_alive = false
+            if why.class is .ClientCanceled { return .Given { failure: .Some(why.clone()) } }
+            if std.mem.replace(mut a.translation, .None) is .Some(t) {
+                let out = std.bytes.Bytes.new()
+                t.encoder.write(.Failed { failure: why.clone() }, mut out)
+                let _ = f.conn.write_piece(out.view_of())
+                let _ = f.conn.end_stream()
+            }
+            .Given { failure: .Some(why.clone()) }
+        },
+        .Copied => {
+            a.count_copied(mut f)
+            f.call.cut_short = true
+            // The missing end of the chunked body tells the client that the answer is not complete.
+            f.conn.keep_alive = false
+            .Given { failure: .Some(why.clone()) }
+        },
+    }
+}
+
+/// A broken connection after the first event is an answer cut short.
+pub fn as_cut(f: Failure, committed: bool) -> Failure {
+    if !committed || f.class is .Timeout || f.class is .ClientCanceled { f.clone() } else { fault(502, .Truncated, f.message) }
+}
+
+/// Whether the provider has been silent for too long.
+pub fn Relay.is_overdue(a: Relay, now: u64, idle_ms: u64) -> bool {
+    if a.shape is .Refused { return now > a.since + ERROR_TEXT_NS }
+    now.saturating_sub(a.heard) > idle_ms * 1_000_000
+}
+
+/// Turns an answer outside 200-299 into a failure. Redirects are never followed.
+priv fn Relay.refusal(mut a: Relay, mut f: Flight) -> Progress needs { std.sys.Clock } {
+    let d = f.deployment()
+    a.kept.truncate(std.num.min(a.kept.len(), MAX_ERROR_BYTES))
+    let e = read_error(d.target.kind, a.status, a.kept.view_of(), retry_after_ms(a.retry_after, std.sys.Clock.wall()))
+    // Some providers quote the key they refuse.
+    if !d.secret.is_empty() { e.message = e.message.replace(d.secret, "[key]") }
+    if a.status >= 300 && a.status < 400 { e = fault(502, .BadRequest, "the provider answered with a redirect, which is not followed; check its base_url") }
+    f.call.provider_error = .Some(ProviderAnswer { status: a.status, headers: a.headers.clone(), body: std.mem.replace(mut a.kept, std.bytes.Bytes.new()).into_vec() })
+    .Failed { failure: e }
+}
+
+// Chat streams
+
+priv fn Relay.translate(mut a: Relay, gw: Gateway, mut f: Flight, data: [u8], done: bool) -> Progress needs { Io } {
+    let .Some(t) = std.mem.replace(mut a.translation, .None) else { return .More }
+    let out = std.bytes.Bytes.new()
+    let steps: Vec<Event> = []
+    let at: u64 = 0
+    let ended: Option<Progress> = loop {
+        steps.clear()
+        let more = try {
+            match a.parser.step(data, mut at)? {
+                .Some(ev) => { a.heard = std.sys.Clock.now(); t.decoder.read(ev.event, ev.data, mut steps); true },
+                .None => { if done { t.decoder.close(mut steps) }; false },
+            }
+        } catch { _ => {
+            steps.push(.Failed { failure: as_cut(fault(502, .Unavailable, "the provider's answer was not a valid event stream"), f.call.committed) })
+            false
+        } }
+        let failed: Option<Failure> = .None
+        for i in 0..steps.len() {
+            if steps[i] is .Failed { failure } {
+                failed = .Some(failure.clone())
+                if f.call.committed { t.encoder.write(steps[i], mut out) }
+                break
+            }
+            f.call.note(steps[i])
+            if !f.call.committed { f.start_events(gw) }
+            t.encoder.write(steps[i], mut out)
+        }
+        if failed is .Some(e) {
+            if !f.call.committed { break .Some(.Failed { failure: e }) }
+            f.call.cut_short = true
+            f.conn.keep_alive = false
+            break .Some(.Given { failure: .Some(e) })
+        }
+        if t.decoder.is_done() {
+            if !f.call.committed { f.start_events(gw) }
+            t.encoder.close(mut out)
+            break .Some(.Given { failure: .None })
+        }
+        if !more { break .None }
+    }
+    a.translation = .Some(move t)
+    if f.call.committed { let _ = f.conn.write_piece(out.view_of()) }
+    let .Some(p) = move ended else { return .More }
+    if p is .Given { .. } { let _ = f.conn.end_stream() }
+    p
+}
+
+/// Counts what an event says about usage.
+priv fn Call.note(mut call: Call, ev: Event) {
+    match ev {
+        .UsageSoFar { usage } => call.usage = .Some(usage.merge(call.usage ?? Usage {})),
+        .Raw { .. } => call.output_estimate += 1,
+        .Text { text } => call.output_estimate += tokens_of_bytes(text.len()),
+        .Reasoning { text } => call.output_estimate += tokens_of_bytes(text.len()),
+        .ToolArgs { args, .. } => call.output_estimate += tokens_of_bytes(args.len()),
+        .ToolStart { .. } | .Finished { .. } | .Failed { .. } => (),
+    }
+}
+
+/// Commits to this answer: from here on nothing can be tried again.
+priv fn Flight.start_events(mut f: Flight, gw: Gateway) needs { Io } {
+    set_header(mut f.call.headers, "Content-Type", "text/event-stream")
+    set_header(mut f.call.headers, "Cache-Control", "no-cache")
+    set_header(mut f.call.headers, "X-Accel-Buffering", "no")
+    f.call.committed = true
+    f.call.first_byte = std.sys.Clock.now()
+    let _ = f.conn.start_stream(200, f.call.headers)
+    gw.drop_body(mut f.call)
+}
+
+// Whole documents
+
+/// Answers with a collected document, in the client's format. Runs in a worker, which may wait for
+/// the client to take it.
+pub fn Flight.give_whole(mut f: Flight, raw: [u8]) needs { Io } fails { Failure } {
+    let d = f.deployment()
+    let out: Vec<u8> = match f.job {
+        .Chat { request } => whole_chat(mut f.call, request, d, raw)?,
+        .Embed { model } => {
+            let (text, usage) = try { read_embeddings(d.target.kind, raw, model, f.call.body.len())? } catch { BadRequest { message } => fail fault(502, .Unavailable, message) }
+            f.call.usage = .Some(usage)
+            text
+        },
+        .Pass { .. } => std.slice.to_vec(raw),
+    }
+    set_header(mut f.call.headers, "Content-Type", "application/json")
+    f.call.committed = true
+    f.call.first_byte = std.sys.Clock.now()
+    if !f.conn.respond(200, f.call.headers, out) { fail client_left() }
+}
+
+priv fn whole_chat(mut call: Call, r: ChatRequest, d: Deployment, raw: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { Failure } {
+    let doc = try { std.json.Doc.parse_bytes(raw)? } catch { std.json.Bad { .. } => fail fault(502, .Unavailable, "the provider's answer could not be read") }
+    let root = doc.root()
+    if !root.is_object() || (root.get("error").is_some() && root.get("choices").is_none() && d.target.kind is .OpenAi) {
+        // Some providers put an error in an answer that says 200.
+        fail read_error(d.target.kind, 502, raw, 0)
+    }
+    if d.target.kind == r.format {
+        call.usage = .Some(usage_anywhere(d.target.kind, root))
+        return rewrite_object(root, [("model", quoted(r.model))], [])
+    }
+    let reply = read_reply(d.target.kind, root)
+    call.usage = .Some(reply.usage)
+    let created = std.sys.Clock.wall().ns / 1_000_000_000
+    std.bytes.of_str(encode_reply(r.format, reply, r.model, call.row.id, created, r.include_reasoning))
+}
+
+// Passthrough
+
+priv const NOT_FORWARDED: [str; 11] = [
+    "connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "set-cookie", "alt-svc",
+    "proxy-authenticate", "upgrade", "trailer", "x-gateway-request-id",
+]
+
+/// The provider's response headers that a client may see.
+priv fn answer_headers(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in headers.entries() {
+        let name = ascii_lower(h.name)
+        let skip = false
+        for n in NOT_FORWARDED { if n == name { skip = true } }
+        // An encoding is only named when the bytes still have it.
+        if name == "content-encoding" { skip = false }
+        if !skip { out.push((h.name.clone(), std.text.from_utf8_lossy(h.value))) }
+    }
+    out
+}
+
+/// How much of an answer that is not a stream is kept to read its usage from.
+priv const KEPT_BYTES: u64 = 4_194_304
+priv const TAIL_BYTES: u64 = 65_536
+
+priv fn Flight.kind(f: Flight) -> Kind { match f.job { .Pass { kind, .. } => kind, _ => .OpenAi } }
+
+/// Forwards bytes unchanged and reads the usage as they pass.
+priv fn Relay.pass_on(mut a: Relay, mut f: Flight, data: [u8]) needs { Io } {
+    let _ = f.conn.write_piece(data)
+    if a.events && a.readable {
+        let at: u64 = 0
+        a.readable = try {
+            while a.parser.step(data, mut at)? is .Some(ev) {
+                f.call.output_estimate += 1
+                if ev.data.contains("\"usage") { a.usage = a.usage.merge(usage_in_text(f.kind(), ev.data)) }
+            }
+            true
+        } catch { _ => false } // too long a line: keep forwarding, stop reading
+    } else if !a.events {
+        a.kept.push_bytes(data)
+        if a.kept.len() > KEPT_BYTES { a.kept.consume(a.kept.len() - TAIL_BYTES) }
+    }
+}
+
+priv fn Relay.count_copied(mut a: Relay, mut f: Flight) {
+    if !a.events {
+        let text = std.text.from_utf8_lossy(a.kept.view_of())
+        a.usage = if a.total == a.kept.len() { usage_in_text(f.kind(), text) } else { usage_in_tail(f.kind(), text) }
+        if a.usage.is_zero() && f.call.row.path.contains("completions") { f.call.output_estimate = tokens_of_bytes(a.total) }
+    }
+    if !a.usage.is_zero() { f.call.usage = .Some(a.usage) }
+}
+
+/// The usage in a complete JSON answer or stream event. Gemini may answer with a list.
+pub fn usage_in_text(kind: Kind, text: str) -> Usage {
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return Usage {} }
+    let root = doc.root()
+    if !root.is_array() { return usage_anywhere(kind, root) }
+    let total = Usage {}
+    let it = root.elems()
+    while it.next(root) is .Some(e) { total = total.merge(usage_anywhere(kind, e)) }
+    total
+}
+
+/// The last usage object near the end of an answer too long to keep whole.
+pub fn usage_in_tail(kind: Kind, text: str) -> Usage {
+    let at: u64 = text.len()
+    let from: u64 = 0
+    loop {
+        let next = text.find_from("\"usage", from) ?? text.len()
+        if next >= text.len() { break }
+        at = next
+        from = next + 6
+    }
+    let start = text.find_from("{", at) ?? text.len()
+    let depth: u64 = 0
+    for i in start..text.len() {
+        if text.byte(i) == '{' { depth += 1 }
+        if text.byte(i) == '}' {
+            depth -= 1
+            if depth == 0 {
+                let doc = try { std.json.Doc.parse(text[start..i + 1])? } catch { std.json.Bad { .. } => return Usage {} }
+                return usage_of(kind, doc.root())
+            }
+        }
+    }
+    Usage {}
+}

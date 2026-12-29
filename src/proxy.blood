@@ -1,13 +1,15 @@
-/// The attempt loop: choosing a deployment, sending the request, and passing the answer on.
+/// Asking a provider: choosing a deployment, making the request, and trying again after a failure.
+///
+/// A [[Flight]] is a request between its first attempt and its answer. It is a value rather than a
+/// running function, so that no thread is held while a provider thinks. A worker takes it from one
+/// wait to the next, and a loop (`loops.blood`) does the waiting.
 ///
 /// A failure is retried or sent to a fallback only while the client has received nothing. That is
 /// why the answer's `200` waits for the provider's first useful event.
 namespace blood_gateway
 
-priv const MAX_REPLY_BYTES: u64 = 33_554_432
-priv const MAX_ERROR_BYTES: u64 = 65_536
-/// How often a silent provider is checked against its limits, and the client for having left.
-priv const QUIET_SLICE_MS: u64 = 1000
+/// How often a request that is waiting is checked for a client that left.
+pub const CHECK_NS: u64 = 1_000_000_000
 
 /// What a call asks a provider for. The body is in [[Call]].
 pub enum Job {
@@ -23,130 +25,209 @@ priv fn Job.fits(j: Job, d: Deployment) -> bool {
     }
 }
 
-priv fn fault(status: u16, class: Class, message: str) -> Failure { Failure { status, class, message: message.clone() } }
+pub fn fault(status: u16, class: Class, message: str) -> Failure { Failure { status, class, message: message.clone() } }
 
-priv fn client_left() -> Failure { fault(499, .ClientCanceled, "the client closed the request") }
+pub fn client_left() -> Failure { fault(499, .ClientCanceled, "the client closed the request") }
 
-/// Tries the routes in order until one answers. Returns the last failure, or `None` on success.
-pub fn Gateway.run(gw: Gateway, mut conn: Conn, mut call: Call, job: Job, chain: Vec<Route>) -> Option<Failure> needs { Io } {
-    let tried: Vec<str> = []
-    let last: Option<Failure> = .None
-    for ri in 0..chain.len() {
-        if ri > 0 {
-            let .Some(f) = last else { break }
-            if !chain[0].fallback_on.contains(f.class) { break }
-        }
-        let usable: Vec<bool> = []
-        let any = false
-        for i in 0..chain[ri].targets.len() {
-            usable.push(job.fits(chain[ri].targets[i]))
-            if usable[i] { any = true }
-        }
-        if chain[ri].targets.len() == 0 {
-            let f = fault(503, .Unavailable, "${chain[ri].name} is not available: ${chain[ri].problem}")
-            f.last_word = true
-            last = .Some(f)
-            continue
-        }
-        if !any {
-            if last.is_none() { last = .Some(fault(400, .BadRequest, "no model behind ${chain[ri].name} supports this request (images, tools or embeddings)")) }
-            continue
-        }
-        for n in 0..chain[ri].max_attempts {
-            if n > 0 {
-                let after: u64 = match last { .Some(f) => f.retry_after_ms, .None => 0 }
-                let wait = backoff_ms(n, chain[ri].backoff_base_ms, chain[ri].backoff_max_ms, after, std.rand.below(1_000_000_007) ?? 0)
-                std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
-                if conn.is_gone() { return .Some(client_left()) }
-            }
-            let now = std.sys.Clock.now()
-            let random = std.rand.below(1_000_000_007) ?? 0
-            let choice: Option<u64> = gw.live.with { mut l =>
-                match l.pick(chain[ri].targets, usable, tried, now, random) {
-                    .Some(i) => .Some(i),
-                    // On a retry, the only healthy one may be one already tried.
-                    .None => if n > 0 { l.pick(chain[ri].targets, usable, [], now, random) } else { .None },
-                }
-            }
-            let .Some(i) = choice else {
-                if last.is_none() || n == 0 {
-                    last = .Some(gw.live.with { mut l => l.explain_pause(chain[ri], usable, now) })
-                    if call.row.provider.is_empty() { call.row.provider = chain[ri].targets[0].provider.clone() }
-                }
-                break
-            }
-            tried.push(chain[ri].targets[i].id.clone())
-            call.row.attempts += 1
-            call.row.provider = chain[ri].targets[i].provider.clone()
-            if !chain[ri].targets[i].target.model.is_empty() { call.row.upstream = chain[ri].targets[i].target.model.clone() }
-            call.price = chain[ri].targets[i].price
-            call.provider_error = .None
-            set_header(mut call.headers, "X-Gateway-Provider", call.row.provider)
-            set_header(mut call.headers, "X-Gateway-Model", call.row.upstream)
-            let failure: Option<Failure> = try {
-                attempt(gw, mut conn, mut call, job, chain[ri].targets[i])?
-                .None
-            } catch { f => .Some(f) }
-            let ended = std.sys.Clock.now()
-            gw.live.with { mut l =>
-                match failure {
-                    .Some(f) => l.failed(chain[ri].targets[i], f, ended),
-                    .None => l.succeeded(chain[ri].targets[i]),
-                }
-                let outcome = match failure { .Some(f) => f.class.text(), .None => "ok" }
-                l.count("gateway_attempts_total{provider=\"${call.row.provider}\",outcome=\"$outcome\"}", 1)
-            }
-            let .Some(f) = failure else { return .None }
-            call.row.failures.push(AttemptRow {
-                provider: call.row.provider.clone(), upstream: call.row.upstream.clone(), class: f.class.text(),
-                status: f.status, message: short_text(f.message, 300), ms: (ended - now) / 1_000_000,
-            })
-            last = .Some(f.clone())
-            if call.committed || f.class is .ClientCanceled { return last }
-            if !f.class.retryable() { break }
-        }
-    }
-    last
+/// A checked request that may go to a provider.
+pub struct Plan { pub call: Call, pub job: Job, pub chain: Vec<Route> }
+
+pub struct Flight {
+    pub conn: Conn,
+    pub call: Call,
+    pub job: Job,
+    /// The routes to try, in order.
+    chain: Vec<Route>,
+    route: u64 = 0,
+    /// Whether `usable` is filled in for `route`.
+    entered: bool = false,
+    usable: Vec<bool> = [],
+    /// Attempts made on this route, and whether the pause before the next one is over.
+    round: u64 = 0,
+    rested: bool = false,
+    /// Deployments already tried, on any route.
+    tried: Vec<str> = [],
+    /// The deployment of the current attempt, and when the attempt began.
+    target: u64 = 0,
+    began: u64 = 0,
+    pub last: Option<Failure> = .None,
 }
 
-// One attempt
+pub fn Flight.new(move conn: Conn, move plan: Plan) -> Flight {
+    let Plan { call, job, chain } = move plan
+    Flight { conn: move conn, call: move call, job: move job, chain: move chain }
+}
 
-priv fn attempt(gw: Gateway, mut conn: Conn, mut call: Call, job: Job, d: Deployment) needs { Io } fails { Failure } {
-    match job {
+/// The deployment of the current attempt.
+pub fn Flight.deployment(f: Flight) -> Deployment { f.chain[f.route].targets[f.target].clone() }
+
+/// What a flight needs next.
+pub enum Next {
+    /// Send this and wait for the answer.
+    Ask { request: http.PreparedOpen },
+    /// Wait until this time, then go on.
+    Pause { until: u64 },
+    /// Nothing: `last` is the outcome, or `None` for an answer that was given.
+    Over,
+}
+
+priv fn Flight.leave_route(mut f: Flight) {
+    f.route += 1
+    f.entered = false
+    f.round = 0
+    f.rested = false
+}
+
+/// Finds the deployments of the next route that can serve this request. False when none can.
+priv fn Flight.enter_route(mut f: Flight) -> bool {
+    f.entered = true
+    f.usable = []
+    let any = false
+    for i in 0..f.chain[f.route].targets.len() {
+        let fits = f.job.fits(f.chain[f.route].targets[i])
+        f.usable.push(fits)
+        if fits { any = true }
+    }
+    let name = f.chain[f.route].name.clone()
+    if f.usable.len() == 0 {
+        let none = fault(503, .Unavailable, "$name is not available: ${f.chain[f.route].problem}")
+        none.last_word = true
+        f.last = .Some(none)
+    } else if !any && f.last.is_none() {
+        f.last = .Some(fault(400, .BadRequest, "no model behind $name supports this request (images, tools or embeddings)"))
+    }
+    any
+}
+
+/// Goes on to the next attempt.
+pub fn Flight.next(mut f: Flight, gw: Gateway) -> Next needs { Io } {
+    while f.route < f.chain.len() {
+        if !f.entered {
+            if f.route > 0 {
+                let on = match f.last { .Some(e) => f.chain[0].fallback_on.contains(e.class), .None => false }
+                if !on { break }
+            }
+            if !f.enter_route() { f.leave_route(); continue }
+        }
+        if f.round >= f.chain[f.route].max_attempts { f.leave_route(); continue }
+        if f.round > 0 {
+            if !f.rested {
+                f.rested = true
+                let after: u64 = match f.last { .Some(e) => e.retry_after_ms, .None => 0 }
+                let wait = backoff_ms(f.round, f.chain[f.route].backoff_base_ms, f.chain[f.route].backoff_max_ms, after, std.rand.below(1_000_000_007) ?? 0)
+                return .Pause { until: std.sys.Clock.now() + wait * 1_000_000 }
+            }
+            if f.conn.is_gone() { f.last = .Some(client_left()); return .Over }
+            if gw.cut_off() { f.last = .Some(restarting()); return .Over }
+        }
+        f.rested = false
+        let now = std.sys.Clock.now()
+        let random = std.rand.below(1_000_000_007) ?? 0
+        let choice: Option<u64> = gw.live.with { mut l =>
+            match l.pick(f.chain[f.route].targets, f.usable, f.tried, now, random) {
+                .Some(i) => .Some(i),
+                // On a retry, the only healthy one may be one already tried.
+                .None => if f.round > 0 { l.pick(f.chain[f.route].targets, f.usable, [], now, random) } else { .None },
+            }
+        }
+        let .Some(i) = choice else {
+            if f.last.is_none() || f.round == 0 {
+                let paused = gw.live.with { mut l => l.explain_pause(f.chain[f.route], f.usable, now) }
+                f.last = .Some(paused)
+                if f.call.row.provider.is_empty() { f.call.row.provider = f.chain[f.route].targets[0].provider.clone() }
+            }
+            f.leave_route()
+            continue
+        }
+        f.target = i
+        f.began = now
+        let d = f.deployment()
+        f.tried.push(d.id.clone())
+        f.call.row.attempts += 1
+        f.call.row.provider = d.provider.clone()
+        if !d.target.model.is_empty() { f.call.row.upstream = d.target.model.clone() }
+        f.call.price = d.price
+        f.call.provider_error = .None
+        set_header(mut f.call.headers, "X-Gateway-Provider", f.call.row.provider)
+        set_header(mut f.call.headers, "X-Gateway-Model", f.call.row.upstream)
+        let made: Result<http.PreparedOpen, Failure> = try { .Ok(prepare(gw, mut f.call, f.job, d)?) } catch { e => .Err(e) }
+        match move made {
+            .Ok(request) => return .Ask { request },
+            .Err(e) => if f.landed(gw, .Some(e)) { return .Over },
+        }
+    }
+    .Over
+}
+
+/// Records how the current attempt ended. True when that settles the request.
+pub fn Flight.landed(mut f: Flight, gw: Gateway, failure: Option<Failure>) -> bool needs { std.sys.Clock } {
+    let ended = std.sys.Clock.now()
+    let d = f.deployment()
+    gw.live.with { mut l =>
+        match failure {
+            .Some(e) => l.failed(d, e, ended),
+            .None => l.succeeded(d),
+        }
+        let outcome = match failure { .Some(e) => e.class.text(), .None => "ok" }
+        l.count("gateway_attempts_total{provider=\"${f.call.row.provider}\",outcome=\"$outcome\"}", 1)
+    }
+    f.last = failure.clone()
+    let .Some(e) = failure else { return true }
+    f.call.row.failures.push(AttemptRow {
+        provider: f.call.row.provider.clone(), upstream: f.call.row.upstream.clone(), class: e.class.text(),
+        status: e.status, message: short_text(e.message, 300), ms: (ended - f.began) / 1_000_000,
+    })
+    if f.call.committed || e.class is .ClientCanceled { return true }
+    if e.class.retryable() { f.round += 1 } else { f.leave_route() }
+    false
+}
+
+// The request to the provider
+
+/// Makes the request of one attempt. The body is copied, because another attempt may need it.
+priv fn prepare(gw: Gateway, mut call: Call, job: Job, d: Deployment) -> http.PreparedOpen needs { Io } fails { Failure } {
+    let req = match job {
         .Chat { request } => {
             let up = try { build_chat(d.target, request, call.body)? } catch { BadRequest { message } => fail fault(400, .BadRequest, message) }
             if up.dropped.len() > 0 { set_header(mut call.headers, "X-Gateway-Dropped-Params", std.text.join(up.dropped, ",")) }
             let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
             if d.target.kind is .Anthropic && request.format is .Anthropic && !request.beta.is_empty() { headers.push(("anthropic-beta", request.beta.clone())) }
-            let s = open(d, .Post, "${d.target.base_url}${up.path}", headers, up.body)?
-            defer http.HttpStream.close(move s)
-            check_status(mut call, mut s, d)?
-            if request.stream { stream_chat(gw, mut conn, mut call, request, d, mut s)? } else { whole_chat(gw, mut conn, mut call, request, d, mut s)? }
+            request_to(d, .Post, "${d.target.base_url}${up.path}", headers, up.body)?
         },
-        .Embed { model } => {
+        .Embed { .. } => {
             let up = try { build_embeddings(d.target, call.body)? } catch { BadRequest { message } => fail fault(400, .BadRequest, message) }
-            let s = open(d, .Post, "${d.target.base_url}${up.path}", [("Content-Type", "application/json")], up.body)?
-            defer http.HttpStream.close(move s)
-            check_status(mut call, mut s, d)?
-            let raw = read_all(gw, mut conn, mut s, d)?
-            let (out, usage) = try { read_embeddings(d.target.kind, raw, model, call.body.len())? } catch { BadRequest { message } => fail fault(502, .Unavailable, message) }
-            call.usage = .Some(usage)
-            send_json(mut conn, mut call, out)?
+            request_to(d, .Post, "${d.target.base_url}${up.path}", [("Content-Type", "application/json")], up.body)?
         },
-        .Pass { method, target, headers, kind } => {
-            let s = open(d, method, target, headers, call.body)?
-            defer http.HttpStream.close(move s)
-            check_status(mut call, mut s, d)?
-            copy_answer(gw, mut conn, mut call, kind, d, mut s)?
-        },
+        .Pass { method, target, headers, .. } => request_to(d, method, target, headers, call.body)?,
+    }
+    let url = try { http.parse_url(req.url)? } catch { _ => fail fault(502, .Connect, "the provider's address is not a valid URL") }
+    let addresses: Vec<str> = try { http.HostLookup.resolve(url.host)? } catch { _ => fail fault(502, .Connect, "could not find the provider's address: ${url.host}") }
+    let roots: Option<std.sync.Shared<tls.TrustStore>> = if url.scheme is .Https { gw.trusted_roots()? } else { .None }
+    try {
+        client_config(d.allow_private).prepare_request_shared(move req, move roots, addresses)?
+    } catch { e => fail transport_failure(e) }
+}
+
+/// Each attempt opens its own connection to the provider.
+pub fn client_config(allow_private: bool) -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: allow_private, allow_private_ips: allow_private, max_idle_per_host: 0 }
+}
+
+/// The certificates this machine trusts. They are read once, for the first request over TLS.
+priv fn Gateway.trusted_roots(gw: Gateway) -> Option<std.sync.Shared<tls.TrustStore>> needs { std.sys.TlsRoots } fails { Failure } {
+    gw.roots.with { mut held =>
+        if held.len_linear() == 0 {
+            let loaded = try { tls.TrustStore.system()? } catch { _ => fail fault(502, .Connect, "this machine's trusted certificates could not be read") }
+            held.push_linear(std.sync.Shared.new(move loaded))
+        }
+        .Some(std.sync.Shared.share(held[0]))
     }
 }
 
-/// Sends a request to the provider and waits for the head of its answer.
-pub fn open(d: Deployment, method: http.Method, url: str, headers: Vec<(str, str)>, body: [u8]) -> http.HttpStream needs { Io } fails { Failure } {
+/// `idle_ms` is 0, for no limit, in the requests that a loop waits for: it keeps that time itself.
+priv fn request_to(d: Deployment, method: http.Method, url: str, headers: Vec<(str, str)>, body: [u8], idle_ms: u64 = 0) -> http.ClientRequest fails { Failure } {
     let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
-        connect_ms: d.timeouts.connect_ms, headers_ms: d.timeouts.headers_ms,
-        total_ms: d.timeouts.total_ms, idle_ms: QUIET_SLICE_MS,
+        connect_ms: d.timeouts.connect_ms, headers_ms: d.timeouts.headers_ms, total_ms: d.timeouts.total_ms, idle_ms,
     })
     try {
         for h in headers { req.headers.append(h.0, h.1)? }
@@ -159,13 +240,18 @@ pub fn open(d: Deployment, method: http.Method, url: str, headers: Vec<(str, str
             .Gemini => req.headers.set("x-goog-api-key", d.secret)?,
         }
     } catch { _ => fail fault(502, .UpstreamAuth, "the provider's key or a forwarded header has characters a header cannot hold") }
-    let sent = if body.len > 0 { req.with_bytes_body(std.slice.to_vec(body)) } else { move req }
+    if body.len > 0 { req.with_bytes_body(std.slice.to_vec(body)) } else { move req }
+}
+
+/// Sends a request and waits in this thread for the head of its answer. For short questions only.
+pub fn open(d: Deployment, method: http.Method, url: str, headers: Vec<(str, str)>, body: [u8]) -> http.HttpStream needs { Io } fails { Failure } {
+    let req = request_to(d, method, url, headers, body, d.timeouts.idle_ms)?
     try {
-        http.HttpStream.open(sent, http.StreamConfig { allow_http: d.allow_private, allow_private_ips: d.allow_private })?
+        http.HttpStream.open(req, http.StreamConfig { allow_http: d.allow_private, allow_private_ips: d.allow_private })?
     } catch { e => fail transport_failure(e) }
 }
 
-priv fn transport_failure(e: http.ClientError) -> Failure {
+pub fn transport_failure(e: http.ClientError) -> Failure {
     match e {
         .Request { kind, .. } => match kind {
             .Timeout { phase } => fault(504, .Timeout, match phase {
@@ -184,280 +270,10 @@ priv fn transport_failure(e: http.ClientError) -> Failure {
     }
 }
 
-/// Turns an answer outside 200-299 into a failure. Redirects are never followed.
-priv fn check_status(mut call: Call, mut s: http.HttpStream, d: Deployment) needs { Io } fails { Failure } {
-    if s.is_ok() { return }
-    let body = std.bytes.Bytes.new()
-    let give_up = std.sys.Clock.now() + 5_000_000_000
-    while body.len() < MAX_ERROR_BYTES && std.sys.Clock.now() < give_up {
-        let piece: Option<Vec<u8>> = try { s.next_chunk()? } catch { _ => .None }
-        if piece is .Some(p) { body.push_bytes(p) } else { break }
-    }
-    body.truncate(std.num.min(body.len(), MAX_ERROR_BYTES))
-    let wait = retry_after_ms(s.header("retry-after") ?? "", std.sys.Clock.wall())
-    let f = read_error(d.target.kind, s.status(), body.view_of(), wait)
-    // Some providers quote the key they refuse.
-    if !d.secret.is_empty() { f.message = f.message.replace(d.secret, "[key]") }
-    if s.is_redirect() { f = fault(502, .BadRequest, "the provider answered with a redirect, which is not followed; check its base_url") }
-    call.provider_error = .Some(ProviderAnswer { status: s.status(), headers: answer_headers(s), body: body.into_vec() })
-    fail f
-}
+pub fn restarting() -> Failure { fault(503, .Unavailable, "the gateway is restarting") }
 
-/// What came from the provider: data, nothing for a while, or the end.
-priv enum Next<T> { Item { item: T }, Quiet, End }
-
-priv fn is_quiet(e: http.ClientError) -> bool {
-    match e {
-        .Request { kind, .. } => match kind { .Timeout { phase } => phase is .Idle, _ => false },
-        .Response { .. } => false,
-    }
-}
-
-priv fn next_piece(mut s: http.HttpStream) -> Next<Vec<u8>> needs { Io } fails { Failure } {
-    try { match s.next_chunk()? { .Some(p) => .Item { item: p }, .None => .End } } catch {
-        e => if is_quiet(e) { .Quiet } else { fail transport_failure(e) },
-    }
-}
-
-priv fn next_event(mut s: http.HttpStream, mut p: http.SseParser) -> Next<http.SseEvent> needs { Io } fails { Failure } {
-    try { match s.next_sse(mut p)? { .Some(ev) => .Item { item: ev }, .None => .End } } catch {
-        e => if is_quiet(e) { .Quiet } else { fail transport_failure(e) },
-    }
-}
-
-/// Called whenever the provider is silent: gives up when it has been for too long, when the client
-/// has left, or when the server is stopping.
-priv fn wait_more(gw: Gateway, mut conn: Conn, d: Deployment, heard: u64) needs { Io } fails { Failure } {
-    let now = std.sys.Clock.now()
-    if now - heard > d.timeouts.idle_ms * 1_000_000 { fail fault(504, .Timeout, "the provider stopped sending") }
-    if conn.is_gone() { fail client_left() }
+/// Whether the time that running requests had after a stop signal is over.
+pub fn Gateway.cut_off(gw: Gateway) -> bool needs { std.sys.Clock } {
     let stop = gw.stop_at.load(.Acquire)
-    if stop != 0 && now > stop { fail fault(503, .Unavailable, "the gateway is restarting") }
-}
-
-priv fn read_all(gw: Gateway, mut conn: Conn, mut s: http.HttpStream, d: Deployment) -> Vec<u8> needs { Io } fails { Failure } {
-    let body = std.bytes.Bytes.new()
-    let heard = std.sys.Clock.now()
-    loop {
-        match next_piece(mut s)? {
-            .Item { item } => {
-                if body.len() + item.len() > MAX_REPLY_BYTES { fail fault(502, .BadRequest, "the provider's answer is too large") }
-                body.push_bytes(item)
-                heard = std.sys.Clock.now()
-            },
-            .Quiet => wait_more(gw, mut conn, d, heard)?,
-            .End => return body.into_vec(),
-        }
-    }
-}
-
-priv fn send_json(mut conn: Conn, mut call: Call, body: [u8]) needs { Io } fails { Failure } {
-    set_header(mut call.headers, "Content-Type", "application/json")
-    call.committed = true
-    call.first_byte = std.sys.Clock.now()
-    if !conn.respond(200, call.headers, body) { fail client_left() }
-}
-
-priv fn whole_chat(gw: Gateway, mut conn: Conn, mut call: Call, r: ChatRequest, d: Deployment, mut s: http.HttpStream) needs { Io } fails { Failure } {
-    let raw = read_all(gw, mut conn, mut s, d)?
-    let doc = try { std.json.Doc.parse_bytes(raw)? } catch { std.json.Bad { .. } => fail fault(502, .Unavailable, "the provider's answer could not be read") }
-    let root = doc.root()
-    if !root.is_object() || (root.get("error").is_some() && root.get("choices").is_none() && d.target.kind is .OpenAi) {
-        // Some providers put an error in an answer that says 200.
-        fail read_error(d.target.kind, 502, raw, 0)
-    }
-    if d.target.kind == r.format {
-        call.usage = .Some(usage_anywhere(d.target.kind, root))
-        return send_json(mut conn, mut call, rewrite_object(root, [("model", quoted(r.model))], []))?
-    }
-    let reply = read_reply(d.target.kind, root)
-    call.usage = .Some(reply.usage)
-    let created = std.sys.Clock.wall().ns / 1_000_000_000
-    send_json(mut conn, mut call, std.bytes.of_str(encode_reply(r.format, reply, r.model, call.row.id, created, r.include_reasoning)))?
-}
-
-priv fn stream_chat(gw: Gateway, mut conn: Conn, mut call: Call, r: ChatRequest, d: Deployment, mut s: http.HttpStream) needs { Io } fails { Failure } {
-    let decoder = Decoder.new(d.target.kind, r.format, r.include_usage)
-    let encoder = Encoder.new(r, call.row.id, std.sys.Clock.wall().ns / 1_000_000_000, call.input_estimate)
-    let parser = http.SseParser.new()
-    let steps: Vec<Event> = []
-    let out = std.bytes.Bytes.new()
-    let heard = std.sys.Clock.now()
-    loop {
-        steps.clear()
-        out.clear()
-        let next: Next<http.SseEvent> = try { next_event(mut s, mut parser)? } catch { f => {
-            // A broken connection after the first event is an answer cut short.
-            if !call.committed { fail f }
-            steps.push(.Failed { failure: if f.class is .Timeout { f } else { fault(502, .Truncated, f.message) } })
-            .Quiet
-        } }
-        match next {
-            .Item { item } => { heard = std.sys.Clock.now(); decoder.read(item.event, item.data, mut steps) },
-            .End => decoder.close(mut steps),
-            .Quiet => if steps.len() == 0 {
-                try { wait_more(gw, mut conn, d, heard)? } catch { f => {
-                    if !call.committed || f.class is .ClientCanceled { call.cut_short = true; fail f }
-                    steps.push(.Failed { failure: f })
-                } }
-            },
-        }
-        for i in 0..steps.len() {
-            match steps[i] {
-                .Failed { failure } => {
-                    if !call.committed { fail failure.clone() }
-                    call.cut_short = true
-                    encoder.write(steps[i], mut out)
-                    conn.keep_alive = false
-                    if conn.write_piece(out.view_of()) { let _ = conn.end_stream() }
-                    fail failure.clone()
-                },
-                .UsageSoFar { usage } => call.usage = .Some(usage.merge(call.usage ?? Usage {})),
-                .Raw { .. } => call.output_estimate += 1,
-                .Text { text } => call.output_estimate += tokens_of_bytes(text.len()),
-                .Reasoning { text } => call.output_estimate += tokens_of_bytes(text.len()),
-                .ToolArgs { args, .. } => call.output_estimate += tokens_of_bytes(args.len()),
-                .ToolStart { .. } | .Finished { .. } => (),
-            }
-            if !call.committed { start_events(gw, mut conn, mut call)? }
-            encoder.write(steps[i], mut out)
-        }
-        if decoder.is_done() {
-            if !call.committed { start_events(gw, mut conn, mut call)? }
-            encoder.close(mut out)
-            if !conn.write_piece(out.view_of()) || !conn.end_stream() { fail client_left() }
-            return
-        }
-        if !conn.write_piece(out.view_of()) { call.cut_short = true; fail client_left() }
-    }
-}
-
-/// Commits to this answer: from here on nothing can be tried again.
-priv fn start_events(gw: Gateway, mut conn: Conn, mut call: Call) needs { Io } fails { Failure } {
-    set_header(mut call.headers, "Content-Type", "text/event-stream")
-    set_header(mut call.headers, "Cache-Control", "no-cache")
-    set_header(mut call.headers, "X-Accel-Buffering", "no")
-    call.committed = true
-    call.first_byte = std.sys.Clock.now()
-    if !conn.start_stream(200, call.headers) { call.cut_short = true; fail client_left() }
-    gw.drop_body(mut call)
-}
-
-// Passthrough
-
-priv const NOT_FORWARDED: [str; 11] = [
-    "connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "set-cookie", "alt-svc",
-    "proxy-authenticate", "upgrade", "trailer", "x-gateway-request-id",
-]
-
-/// The provider's response headers that a client may see.
-priv fn answer_headers(s: http.HttpStream) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    for h in s.headers().entries() {
-        let name = ascii_lower(h.name)
-        let skip = false
-        for n in NOT_FORWARDED { if n == name { skip = true } }
-        // An encoding is only named when the bytes still have it.
-        if name == "content-encoding" { skip = false }
-        if !skip { out.push((h.name.clone(), std.text.from_utf8_lossy(h.value))) }
-    }
-    out
-}
-
-/// How much of an answer that is not a stream is kept to read its usage from.
-priv const KEPT_BYTES: u64 = 4_194_304
-priv const TAIL_BYTES: u64 = 65_536
-
-/// Forwards the provider's bytes unchanged and reads the usage as they pass.
-priv fn copy_answer(gw: Gateway, mut conn: Conn, mut call: Call, kind: Kind, d: Deployment, mut s: http.HttpStream) needs { Io } fails { Failure } {
-    let headers = answer_headers(s)
-    let events = ascii_lower(s.header("content-type") ?? "").starts_with("text/event-stream")
-    if events { set_header(mut headers, "X-Accel-Buffering", "no") }
-    for h in call.headers { set_header(mut headers, h.0, h.1) }
-    call.committed = true
-    call.first_byte = std.sys.Clock.now()
-    if !conn.start_stream(s.status(), headers) { fail client_left() }
-    gw.drop_body(mut call)
-    let parser = http.SseParser.new()
-    let readable = true
-    let kept = std.bytes.Bytes.new()
-    let total: u64 = 0
-    let usage = Usage {}
-    let heard = std.sys.Clock.now()
-    let failure: Option<Failure> = try {
-        loop {
-            match next_piece(mut s)? {
-                .Item { item } => {
-                    heard = std.sys.Clock.now()
-                    total += item.len()
-                    if !conn.write_piece(item) { fail client_left() }
-                    if events && readable {
-                        let at: u64 = 0
-                        readable = try {
-                            while parser.step(item, mut at)? is .Some(ev) {
-                                call.output_estimate += 1
-                                if ev.data.contains("\"usage") { usage = usage.merge(usage_in_text(kind, ev.data)) }
-                            }
-                            true
-                        } catch { _ => false } // too long a line: keep forwarding, stop reading
-                    } else if !events {
-                        kept.push_bytes(item)
-                        if kept.len() > KEPT_BYTES { kept.consume(kept.len() - TAIL_BYTES) }
-                    }
-                },
-                .Quiet => wait_more(gw, mut conn, d, heard)?,
-                .End => break,
-            }
-        }
-        .None
-    } catch { f => .Some(f) }
-    if !events {
-        let text = std.text.from_utf8_lossy(kept.view_of())
-        usage = if total == kept.len() { usage_in_text(kind, text) } else { usage_in_tail(kind, text) }
-        if usage.is_zero() && call.row.path.contains("completions") { call.output_estimate = tokens_of_bytes(total) }
-    }
-    if !usage.is_zero() { call.usage = .Some(usage) }
-    if failure is .Some(f) {
-        call.cut_short = true
-        conn.keep_alive = false
-        // The missing end of the chunked body tells the client that the answer is not complete.
-        fail if f.class is .ClientCanceled || f.class is .Timeout { f } else { fault(502, .Truncated, f.message) }
-    }
-    if !conn.end_stream() { fail client_left() }
-}
-
-/// The usage in a complete JSON answer or stream event. Gemini may answer with a list.
-pub fn usage_in_text(kind: Kind, text: str) -> Usage {
-    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return Usage {} }
-    let root = doc.root()
-    if !root.is_array() { return usage_anywhere(kind, root) }
-    let total = Usage {}
-    let it = root.elems()
-    while it.next(root) is .Some(e) { total = total.merge(usage_anywhere(kind, e)) }
-    total
-}
-
-/// The last usage object near the end of an answer too long to keep whole.
-pub fn usage_in_tail(kind: Kind, text: str) -> Usage {
-    let at: u64 = text.len()
-    let from: u64 = 0
-    loop {
-        let next = text.find_from("\"usage", from) ?? text.len()
-        if next >= text.len() { break }
-        at = next
-        from = next + 6
-    }
-    let start = text.find_from("{", at) ?? text.len()
-    let depth: u64 = 0
-    for i in start..text.len() {
-        if text.byte(i) == '{' { depth += 1 }
-        if text.byte(i) == '}' {
-            depth -= 1
-            if depth == 0 {
-                let doc = try { std.json.Doc.parse(text[start..i + 1])? } catch { std.json.Bad { .. } => return Usage {} }
-                return usage_of(kind, doc.root())
-            }
-        }
-    }
-    Usage {}
+    stop != 0 && std.sys.Clock.now() > stop
 }

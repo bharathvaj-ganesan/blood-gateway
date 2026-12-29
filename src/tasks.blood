@@ -1,4 +1,5 @@
-/// The server's running parts: the listener, the workers, and the work done in the background.
+/// The server's running parts: the listener, the workers, the loops, and the work done in the
+/// background.
 namespace blood_gateway
 
 priv const SECOND: u64 = 1_000_000_000
@@ -12,8 +13,27 @@ priv const ROWS_KEPT: u64 = 10_000
 
 priv fn worker(gw: Gateway) needs { Io, std.sys.Fs } {
     loop {
-        let fd = try { gw.conns.recv()? } catch { std.sync.ChannelClosed {} => return }
-        serve_connection(gw, move fd)
+        let w = try { gw.conns.recv()? } catch { std.sync.ChannelClosed {} => return }
+        gw.attend(move w)
+    }
+}
+
+/// Runs a loop. Without its loops the gateway cannot answer, so it stops if one fails.
+priv fn looper(gw: Gateway, index: u64) needs { Io, std.sys.Stdio, std.sys.Process } {
+    try { run_loop(gw, index)? } catch { e => {
+        std.sys.Stdio.eprintln("the event loop failed: $e")
+        std.sys.Process.exit(1)
+    } }
+}
+
+/// Waits until every connection is closed, then ends the workers and the loops. Running requests
+/// need both until then. The keeper ends the process if this takes too long.
+priv fn wind_down(gw: Gateway) needs { std.sys.Clock } {
+    while gw.open.load(.Acquire) > 0 { std.sys.Clock.sleep(std.time.millis(20)) }
+    std.sync.Channel.close(gw.conns)
+    for i in 0..gw.loops.len_linear() {
+        std.sync.Channel.close(gw.loops[i].inbox)
+        gw.loops[i].wake()
     }
 }
 
@@ -69,8 +89,8 @@ priv fn keeper(gw: Gateway) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, st
         }
         let stop = gw.stop_at.load(.Acquire)
         if stop != 0 && now > stop + EXIT_GRACE_NS {
-            // A worker can still be waiting for a provider that has not answered at all.
-            std.sys.Stdio.eprintln("stopped with requests still waiting for a provider")
+            // Loops give up on providers in time, so this is a client that does not take its answer.
+            std.sys.Stdio.eprintln("stopped with connections still open")
             std.sys.Process.exit(0)
         }
     }
@@ -107,9 +127,10 @@ pub fn serve(gw: Gateway) needs { Io, std.sys.Fs, std.sys.Stdio, std.sys.Signals
         defer std.sync.Channel.close(gw.rows)
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..gw.options.workers { tasks.push_linear(fork { worker(gw) }) }
+        for i in 0..gw.loops.len_linear() { tasks.push_linear(fork { looper(gw, i) }) }
         tasks.push_linear(fork { price_keeper(gw) })
         defer Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
-        defer std.sync.Channel.close(gw.conns)
+        defer wind_down(gw)
         // Set even when the loop below fails, or the background tasks would never end.
         defer gw.stop_at.store(std.sys.Clock.now() + STREAM_GRACE_NS, .Release)
         accept_loop(gw, signals)?
@@ -137,22 +158,23 @@ priv fn accept_loop(gw: Gateway, signals: std.sys.SignalWatcher) needs { Io, std
             if !(kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(20)) }
             continue
         } }
-        match gw.conns.try_send(move fd) {
-            .Ok(_) => (),
-            .Err(.Full { item }) => {
-                gw.live.with { mut l => l.count("gateway_refused_total{reason=\"no_worker\"}", 1) }
-                turn_away(move item)
-            },
-            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        if gw.open.load(.Acquire) >= gw.options.connections {
+            gw.live.with { mut l => l.count("gateway_refused_total{reason=\"too_many_connections\"}", 1) }
+            turn_away(move fd)
+            continue
         }
+        let _ = gw.open.fetch_add(1, .AcqRel)
+        gw.give_back(.New { fd: move fd })
     }
 }
 
-/// Answers a connection that no worker can take.
+/// Answers a connection beyond the limit. Whether the client hears it makes no difference to the
+/// gateway, so this does not wait for it.
 priv fn turn_away(move fd: std.os.Fd) needs { Io } {
-    let sock = try { http.Socket.from_fd(move fd)? } catch { std.sys.IoError { .. } => return }
-    let body = error_body(.OpenAi, 503, "overloaded", "the gateway is busy, try again shortly", "")
-    // Whether the client hears it makes no difference to the gateway.
-    let _ = try { sock.write_all("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body", std.sys.Clock.now() + 50_000_000)?; true } catch { _ => false }
-    http.Socket.close(move sock)
+    let conn = Conn.new(move fd)
+    conn.queued = true
+    conn.keep_alive = false
+    let _ = conn.respond(503, [("Content-Type", "application/json"), ("Retry-After", "1")], error_body(.OpenAi, 503, "overloaded", "the gateway is busy, try again shortly", ""))
+    let _ = conn.push()
+    conn.drop()
 }
