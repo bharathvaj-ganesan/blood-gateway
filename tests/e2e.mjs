@@ -424,6 +424,16 @@ const tests = {
     // Fields without a place in the form survive it.
     assert.equal((await submit("providers/save", { name: "brief", kind: "openai_compatible", base_url: MOCK + "/v1", keys: "MOCK_KEY", allow_private: "1" })).status, 303);
     assert.deepEqual((await current()).providers.find(p => p.name === "brief").timeouts, { idle: "1500ms" });
+    // The rarer settings have fields too, and leave the entry when they are emptied.
+    const rare = { name: "new", kind: "openai_compatible", base_url: MOCK + "/v1", keys: "MOCK_KEY", allow_private: "1", more: "1" };
+    assert.equal((await submit("providers/save", { ...rare, idle: "45s", total: "2m", no_stream_options: "1" })).status, 303);
+    c = (await current()).providers.find(p => p.name === "new");
+    assert.deepEqual([c.timeouts, c.quirks], [{ idle: "45s", total: "2m" }, { no_stream_options: true }]);
+    assert.match(await plain(await panel("providers/edit?name=new")), /name="idle" value="45s"/);
+    assert.equal((await submit("providers/save", { ...rare, idle: "soon" })).status, 400);
+    assert.equal((await submit("providers/save", rare)).status, 303);
+    c = (await current()).providers.find(p => p.name === "new");
+    assert.deepEqual([c.timeouts, c.quirks], [undefined, undefined]);
     let r = await submit("providers/check", { name: "new" });
     assert.match(await plain(r), /class="notice good"/);
     r = await submit("providers/check", { name: "gone" });

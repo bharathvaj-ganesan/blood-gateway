@@ -164,7 +164,20 @@ priv fn providers_page(gw: Gateway, r: Request, result: html.Html) -> Answer nee
         """)
 }
 
-priv struct ProviderForm { name: str = "", kind: str = "openai_compatible", base_url: str = "", keys: str = "", allow_private: bool = false, fresh: bool = true }
+priv struct ProviderForm { name: str = "", kind: str = "openai_compatible", base_url: str = "", keys: str = "", allow_private: bool = false, fresh: bool = true,
+    /// Durations such as `30s`, or `""` for the default.
+    connect: str = "", headers: str = "", idle: str = "", total: str = "",
+    no_stream_options: bool = false,
+}
+
+/// The time limits an entry sets itself, as `{"idle":"30s"}`.
+priv fn timeouts_text(connect: str, headers: str, idle: str, total: str) -> Option<str> {
+    let set: Vec<str> = []
+    for x in [("connect", connect.clone()), ("headers", headers.clone()), ("idle", idle.clone()), ("total", total.clone())] {
+        if !x.1.is_empty() { set.push("${quoted(x.0)}:${quoted(x.1)}") }
+    }
+    if set.is_empty() { .None } else { .Some("{${std.text.join(set, ",")}}") }
+}
 
 priv fn edit_provider_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
     let name = query_value(r.query, "name")
@@ -172,10 +185,23 @@ priv fn edit_provider_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Fs
     let (_, text) = gw.config_text()?
     let c = gw.config()
     let i = c.provider_index(name) ?? fail BadRequest { message: "There is no provider called ${quoted(name)}." }
+    let entry = list_entry(text, "providers", name)?
+    let limits = if entry.is_empty() { "" } else { get_field(entry, "timeouts")? }
+    let own: (str, str, str, str) = try {
+        let doc = std.json.Doc.parse(if limits.is_empty() { "{}" } else { limits })?
+        let t = doc.root()
+        (json_text(t, "connect"), json_text(t, "headers"), json_text(t, "idle"), json_text(t, "total"))
+    } catch { std.json.Bad { .. } => ("", "", "", "") }
     provider_form_page(gw, ProviderForm {
-        name: name.clone(), kind: c.providers[i].kind.text(), base_url: c.providers[i].base_url.clone(), keys: key_lines(list_entry(text, "providers", name)?, name)?,
-        allow_private: c.providers[i].allow_private, fresh: false,
+        name: name.clone(), kind: c.providers[i].kind.text(), base_url: c.providers[i].base_url.clone(), keys: key_lines(entry, name)?,
+        allow_private: c.providers[i].allow_private, fresh: false, no_stream_options: c.providers[i].no_stream_options,
+        connect: own.0, headers: own.1, idle: own.2, total: own.3,
     }, "")?
+}
+
+/// A field for a time limit. The settings may have another default than the one shown.
+priv fn wait_field(label: str, name: str, value: str, usual: str) -> html.Html {
+    field(label, name, value, .Text, "", html.Attrs.new().set("placeholder", usual).set("maxlength", "20"))
 }
 
 /// The field for a key, or why there is none.
@@ -190,6 +216,8 @@ priv fn api_key_field(gw: Gateway, more: bool) -> html.Html {
 }
 
 priv fn provider_form_page(gw: Gateway, p: ProviderForm, wrong: str) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+    // What someone already uses in there, and what a message may be about, should be in sight.
+    let open = !wrong.is_empty() || !keys_closed(gw).is_empty() || !p.connect.is_empty() || !p.headers.is_empty() || !p.idle.is_empty() || !p.total.is_empty() || p.no_stream_options
     let title = if p.fresh { "Add a provider" } else { "Edit ${p.name}" }
     let stored: Vec<StoredKey> = if p.fresh { [] } else { gw.stored_keys(p.name)? }
     let rows = html.each(stored) { k =>
@@ -203,8 +231,11 @@ priv fn provider_form_page(gw: Gateway, p: ProviderForm, wrong: str) -> Answer n
         <label class="field"><span>API</span>${select("kind", "API", [("openai_compatible", "OpenAI-compatible"), ("anthropic", "Anthropic"), ("gemini", "Gemini")], p.kind)}</label>
         ${field("Address", "base_url", p.base_url, .Url, "Such as https://api.groq.com/openai/v1.", html.Attrs.new().flag("required"))}
         ${api_key_field(gw, !stored.is_empty())}
-        ${area_field("Environment variables with keys", "keys", p.keys, 2, "Another way to give keys. One per line, such as GROQ_API_KEY. A number after the name gives it more requests than the others: GROQ_API_KEY_2 3. A new variable needs a restart. Empty for a server that takes no key.")}
         ${checkbox("Allow a private address", "allow_private", p.allow_private, "For a server on this machine or your network, and for plain http://.")}
+        <details class="fold more" ${html.flag("open", open)}><summary>More settings</summary>${hidden("more", "1")}
+        ${area_field("Environment variables with keys", "keys", p.keys, 2, "Another way to give keys. One per line, such as GROQ_API_KEY. A number after the name gives it more requests than the others: GROQ_API_KEY_2 3. A new variable needs a restart. Empty for a server that takes no key.")}
+        <div class="fields">${wait_field("Wait to connect", "connect", p.connect, "10s")}${wait_field("Wait for an answer", "headers", p.headers, "60s")}${wait_field("Longest silence", "idle", p.idle, "90s")}${wait_field("Longest request", "total", p.total, "10m")}</div>
+        ${checkbox("It does not know stream_options", "no_stream_options", p.no_stream_options, "For OpenAI-compatible servers that refuse this field. Tokens of streams are then estimated.")}</details>
         ${form_buttons("/providers")}</form>$list
         """
     .Page { status: form_status(wrong), title, here: "/providers", main }
@@ -236,6 +267,11 @@ priv fn save_provider(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs, std
         }
         entry = set_field(entry, "keys", if keys.is_empty() { .None } else { .Some("[${std.text.join(keys, ",")}]") })?
         entry = set_field(entry, "allow_private", yes(form.is_on("allow_private")))?
+        // A form without these fields leaves them as they are.
+        if form.is_on("more") {
+            entry = set_field(entry, "timeouts", timeouts_text(form.text("connect"), form.text("headers"), form.text("idle"), form.text("total")))?
+            entry = set_field(entry, "quirks", if form.is_on("no_stream_options") { .Some("{\"no_stream_options\":true}") } else { .None })?
+        }
         gw.save_config(revision, pretty(set_list_entry(text, "providers", name, .Some(entry))?))?
         if !plain.is_empty() {
             let sealed = seal_key(gw.options.secret_key, name, plain, std.time.format_rfc3339(std.sys.Clock.wall()))?
@@ -246,6 +282,7 @@ priv fn save_provider(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs, std
         // The key is not written back into the page, so it has to be pasted again.
         ConfigError { message } | BadRequest { message } => return provider_form_page(gw, ProviderForm {
             name, kind: form.text("kind"), base_url: form.text("base_url"), keys: form.text("keys"), allow_private: form.is_on("allow_private"), fresh,
+            connect: form.text("connect"), headers: form.text("headers"), idle: form.text("idle"), total: form.text("total"), no_stream_options: form.is_on("no_stream_options"),
         }, message)?,
         e => fail e,
     }

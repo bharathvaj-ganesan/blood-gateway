@@ -29,7 +29,7 @@ The JSON API under `/backstage/api/` stays, and still takes the token itself.
 - The strict `Content-Security-Policy` allows no inline script or style, so sizes in charts are SVG attributes.
 - Every change of a filter loads a page. On the same machine that takes a few milliseconds.
 - A restart signs everyone out.
-- A form changes only the fields it shows. Rarer settings, such as timeouts, are changed in the JSON on the Settings page.
+- A form changes only the fields it shows. The few without a form, such as names for passthrough, are changed in the JSON on the Settings page.
 
 ## Think again when
 

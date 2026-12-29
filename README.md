@@ -20,9 +20,26 @@ You need Blood 0.0.25 and clang.
 ```sh
 blood pkg fetch
 blood build
-./blood_gateway keys create my-app          # prints bgw_..., once
-OPENAI_API_KEY=sk-... ./blood_gateway serve
 ```
+
+Make two secrets, once. The first signs you in to the panel, the second encrypts provider keys:
+
+```sh
+mkdir -p ~/.config/blood-gateway
+(umask 077; set -C; echo "GATEWAY_ADMIN_TOKEN=$(openssl rand -hex 24)
+GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" > ~/.config/blood-gateway/env)
+```
+
+Then start it:
+
+```sh
+(set -a; . ~/.config/blood-gateway/env; ./blood_gateway serve)
+```
+
+Open `http://127.0.0.1:8080/backstage/` and sign in with the `GATEWAY_ADMIN_TOKEN` from that file. Then, in the panel:
+
+1. **Providers**: press "Add a key" next to OpenAI, Anthropic, Gemini or OpenRouter, or add another provider.
+2. **Keys**: create a gateway key, `bgw_...`. It is shown once.
 
 Then point your tools at it, with the `bgw_...` key:
 
@@ -37,7 +54,7 @@ Models are named `provider/model`, such as `openai/gpt-4o-mini`. The admin panel
 
 The panel shows usage and every request, and changes keys, providers, models, routes and settings. Its Connect page has the steps for Claude Code, Codex, OpenCode, pi, Cline and others.
 
-Set `GATEWAY_ADMIN_TOKEN` to put the panel behind a login page. Without it, the panel opens only on this machine, and to anyone who uses it.
+Without `GATEWAY_ADMIN_TOKEN` there is no login page: the panel then opens only on this machine, to anyone who uses it, and can't add provider keys.
 
 ## What it does
 
@@ -48,19 +65,22 @@ Set `GATEWAY_ADMIN_TOKEN` to put the panel behind a login page. Without it, the 
 
 ## Configuration
 
-It runs without any. To add providers, model names, prices and fallbacks, start from [config.example.json](config.example.json):
+All of it is in the panel, and a change is in use at once:
 
-```sh
-./blood_gateway config check my.json
-./blood_gateway config import my.json
-```
+| Page | What it sets |
+|---|---|
+| Providers | Addresses, API keys, time limits |
+| Models | Names of your own, prices |
+| Routes | Several models behind one name, retries and fallbacks |
+| Keys | Who may use what, limits and budgets |
+| Settings | Limits for new keys, how long the log is kept |
 
-`./blood_gateway help` lists every command and environment variable.
+To copy a setup to another machine, or keep it in Git, `./blood_gateway config export` and `config import` do the same with a file. It never contains keys. `./blood_gateway help` lists every command and environment variable.
 
 ## Good to know
 
 - Prices come from the provider, your configuration or [models.dev](https://models.dev), in that order. A model without a price counts as $0, so budgets don't limit it.
-- Provider keys come from environment variables, or from an admin who adds them in the panel. For that, set `GATEWAY_ADMIN_TOKEN` and `GATEWAY_SECRET_KEY` (from `openssl rand -base64 32`). The gateway encrypts them with the second one, so keep it: without it they have to be added again.
+- Provider keys come from environment variables, or from an admin who adds them in the panel. Those are encrypted with `GATEWAY_SECRET_KEY`. Without it they have to be added again.
 - A key pasted into the configuration is refused.
 - Private addresses and plain `http://` need `"allow_private": true` on that provider.
 
