@@ -125,6 +125,10 @@ const start = async () => {
 const post = (path, body, key = KEY, headers = {}) => fetch(URL_ + path, { method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
 const ask = (model, more = {}) => ({ model, messages: [{ role: "user", content: "hi" }], ...more });
 const admin = (method, path, body, headers = {}) => fetch(URL_ + "/backstage/api/" + path, { method, headers: { "x-requested-with": "blood-gateway", ...headers }, body });
+const panel = path => fetch(URL_ + "/backstage/" + path);
+// Attributes stand in either kind of quotes.
+const plain = async r => (await r.text()).replaceAll("'", '"');
+const submit = (path, form, headers = { "sec-fetch-site": "same-origin" }) => fetch(URL_ + "/backstage/" + path, { method: "POST", redirect: "manual", headers, body: new URLSearchParams(form) });
 const rowOf = async id => until("the log row", async () => (await (await admin("GET", "requests?limit=1000")).json()).find(r => r.id === id));
 
 cli("config", "import", join(dir, "config.json"));
@@ -323,7 +327,7 @@ const tests = {
   async "the admin side"() {
     assert.equal((await fetch(URL_ + "/backstage/api/keys")).status, 403);
     const page = await fetch(URL_ + "/backstage/");
-    assert.match(await page.text(), /<title>Blood gateway/);
+    assert.match(await page.text(), /<title>Overview · Blood gateway<\/title>/);
     const made = await (await admin("POST", "keys", JSON.stringify({ name: "web" }))).json();
     assert.equal((await post("/v1/chat/completions", ask("ant/claude"), made.key)).status, 200);
     assert.equal((await admin("POST", `keys/${made.id}/revoke`)).status, 200);
@@ -340,6 +344,168 @@ const tests = {
     assert.match(metrics, /gateway_body_bytes_held 0/);
     const o = await (await admin("GET", "overview")).json();
     assert.ok(o.usage.length > 0 && o.providers.length === 8);
+  },
+  async "the panel shows its pages, and nothing in them becomes markup"() {
+    await (await post("/v1/chat/completions", ask("oai/ok"), KEY, { "x-app-name": "<i>app</i>" })).text();
+    await until("the log row", async () => (await (await panel("requests")).text()).includes("&lt;i&gt;app&lt;/i&gt;"));
+    for (const path of ["", "?show=cost&by=key&range=7d", "requests", "requests?q=status%3Aerror", "providers", "providers/edit?name=oai", "models", "models/edit?name=priced", "routes", "routes/edit?name=backup", "keys", "keys/edit", "connect", "connect?app=opencode", "connect?app=codex", "connect?app=pi", "connect?app=oh-my-pi", "connect?app=t3-code", "connect?app=fx", "connect?app=ai-sdk", "status", "settings"]) {
+      const r = await panel(path);
+      const text = await r.text();
+      assert.equal(r.status, 200, path);
+      assert.match(r.headers.get("content-security-policy"), /default-src 'none'/);
+      assert.equal(r.headers.get("cache-control"), "no-store");
+      assert.ok(!text.includes("<i>app") && !/ style=| onclick=/.test(text), path);
+    }
+    const apps = /class="apps">(.*?)<\/div>/s.exec(await plain(await panel("connect")))[1];
+    assert.equal(apps.match(/<a /g).length, 15);
+    assert.equal(new Set(apps.match(/<svg.*?<\/svg>/gs)).size, 15, "an app has no mark of its own");
+    // What the recipes hold is what those apps read: valid JSON, with the model and address filled in.
+    const pasted = async (app, model) => [...(await plain(await panel(`connect?app=${app}&model=${encodeURIComponent(model)}`))).matchAll(/<pre id="[^"]*">([^<]*)<\/pre>/g)].map(m => m[1].replaceAll("&quot;", '"').replaceAll("&#34;", '"').replaceAll("&#39;", "'").replaceAll("&amp;", "&"));
+    for (const app of ["pi", "t3-code"]) {
+      const p = JSON.parse((await pasted(app, "ant/claude"))[0]).providers["blood-gateway"];
+      assert.deepEqual([p.baseUrl, p.api, p.models[0].id], [URL_ + "/v1", "openai-completions", "ant/claude"]);
+    }
+    const fx = JSON.parse((await pasted("fx", "ant/claude"))[1]);
+    assert.equal(fx.providers[fx.provider].base_url, URL_ + "/v1");
+    assert.ok(fx.providers[fx.provider].model_metadata[fx.models[fx.provider]].context_window > 0);
+    // Codex goes to OpenAI itself, where models have no prefix.
+    assert.match((await pasted("codex", "openai/gpt-x"))[1], /^model = "gpt-x"\n[\s\S]*\/openai\/v1"/);
+    assert.ok(!(await pasted("codex", "ant/claude"))[1].includes("claude"));
+    const odd = "\"><script>alert(1)</script>";
+    for (const path of ["requests?q=", "requests?id=", "requests?key=", "connect?model=", "connect?app=", "?show=", "providers/edit?name=", "keys/edit?id="]) {
+      assert.ok(!(await (await panel(path + encodeURIComponent(odd))).text()).includes("<script>alert"), path);
+    }
+    assert.equal((await panel("requests?q=in%3Ea")).status, 200);
+    assert.match(await plain(await panel("requests?q=in%3Ea")), /class="notice bad"/);
+    assert.equal((await panel("nothing-here")).status, 404);
+    for (const page of ["99999999999999999999", "18446744073709551615", "-1"]) assert.equal((await panel("requests?page=" + page)).status, 200);
+  },
+  async "the panel changes keys"() {
+    let r = await submit("keys/save", { name: "<b>panel</b>", models: "ant/claude, oai/*", rpm: "50", budget: "2.5", expires: "2099-01-31" });
+    const text = await plain(r);
+    assert.equal(r.status, 200);
+    assert.ok(text.includes("&lt;b&gt;panel&lt;/b&gt;"));
+    const full = /<pre id="new-key">(bgw_[^<]+)</.exec(text)[1];
+    assert.equal((await post("/v1/chat/completions", ask("ant/claude"), full)).status, 200);
+    assert.equal((await post("/v1/chat/completions", ask("oai2/ok"), full)).status, 403);
+    const find = async () => (await (await admin("GET", "keys")).json()).find(k => k.name.includes("panel"));
+    const made = await find();
+    assert.ok(!(await (await panel("keys")).text()).includes(full), "the key is shown a second time");
+    assert.match(await plain(await panel("keys/edit?id=" + made.id)), /value="2099-01-31"/);
+    r = await submit("keys/save", { id: made.id, name: "panel two", models: "oai/ok", rpm: "", budget: "", expires: "2099-01-31" });
+    assert.equal(r.status, 303);
+    r = await post("/v1/chat/completions", ask("oai/ok"), full);
+    assert.equal(r.status, 200, "the key stopped working after a change: " + await r.text());
+    assert.equal((await post("/v1/chat/completions", ask("ant/claude"), full)).status, 403);
+    for (const wrong of [{ name: "" }, { rpm: "-4" }, { rpm: "x" }, { rpm: "99999999999999999999999" }, { budget: "-1" }, { budget: "nan" }, { expires: "2001-01-01" }, { expires: "soon" }]) {
+      r = await submit("keys/save", { name: "kept text", ...wrong });
+      assert.equal(r.status, 400, JSON.stringify(wrong));
+      assert.match(await plain(r), wrong.name === "" ? /role="alert"/ : /value="kept text"/);
+    }
+    // A key that may use nothing stays that way when another field changes.
+    const none = await (await admin("POST", "keys", JSON.stringify({ name: "nothing", models: [] }))).json();
+    assert.equal((await submit("keys/save", { id: none.id, name: "nothing", models: "" })).status, 303);
+    assert.equal((await post("/v1/chat/completions", ask("ant/claude"), none.key)).status, 403);
+    assert.equal((await submit("keys/revoke", { id: made.id })).status, 303);
+    assert.equal((await post("/v1/chat/completions", ask("oai/ok"), full)).status, 401);
+    assert.equal((await submit("keys/revoke", { id: "nope" })).status, 400);
+  },
+  async "the panel changes providers, models, routes and settings"() {
+    const current = async () => JSON.parse((await (await admin("GET", "config")).json()).text);
+    const before = await current();
+    assert.equal((await submit("providers/save", { fresh: "1", name: "new", kind: "openai_compatible", base_url: MOCK + "/v1", keys: "MOCK_KEY 2", allow_private: "1" })).status, 303);
+    assert.equal((await submit("models/save", { fresh: "1", name: "mine", provider: "new", upstream: "ok", input: "0.5", output: "2", tools: "1", reasoning: "1" })).status, 303);
+    assert.equal((await submit("routes/save", { fresh: "1", name: "mix", targets: "mine 3\r\noai/ok", fallback: "ant/claude", on_timeout: "1", attempts: "2" })).status, 303);
+    for (const model of ["new/ok", "mine", "mix"]) assert.equal((await post("/v1/chat/completions", ask(model))).status, 200, model);
+    let c = await current();
+    assert.deepEqual(c.providers.find(p => p.name === "new"), { name: "new", kind: "openai_compatible", base_url: MOCK + "/v1", keys: [{ ref: "env:MOCK_KEY", weight: 2 }], allow_private: true });
+    assert.deepEqual(c.models.find(m => m.name === "mine"), { name: "mine", provider: "new", upstream_model: "ok", price: { input_per_mtok: 0.5, output_per_mtok: 2 }, caps: { vision: false } });
+    assert.deepEqual(c.routes.mix, { deployments: [{ model: "mine", weight: 3 }, { model: "oai/ok" }], fallback: ["ant/claude"], fallback_on: ["timeout"], retry: { max_attempts: 2 } });
+    // Fields without a place in the form survive it.
+    assert.equal((await submit("providers/save", { name: "brief", kind: "openai_compatible", base_url: MOCK + "/v1", keys: "MOCK_KEY", allow_private: "1" })).status, 303);
+    assert.deepEqual((await current()).providers.find(p => p.name === "brief").timeouts, { idle: "1500ms" });
+    let r = await submit("providers/check", { name: "new" });
+    assert.match(await plain(r), /class="notice good"/);
+    r = await submit("providers/check", { name: "gone" });
+    const text = await plain(r);
+    assert.match(text, /class="notice bad"/);
+    assert.ok(!text.includes("sk-mock"));
+    const wrong = [["providers/save", { fresh: "1", name: "new", kind: "gemini", base_url: MOCK }], ["providers/save", { fresh: "1", name: "x", kind: "openai_compatible", base_url: "https://x.example/v1", keys: "sk-proj-abc123" }], ["providers/save", { fresh: "1", name: "x y", kind: "openai_compatible", base_url: "https://x.example/v1" }], ["models/save", { fresh: "1", name: "y", provider: "nobody" }], ["models/save", { fresh: "1", name: "y", provider: "new", input: "abc" }], ["routes/save", { fresh: "1", name: "z", targets: "" }], ["routes/save", { fresh: "1", name: "z", targets: "nobody/x" }], ["routes/save", { fresh: "1", name: "z", targets: "oai/ok 0" }], ["providers/remove", { name: "new" }]];
+    const kept = JSON.stringify(await current());
+    for (const [path, form] of wrong) assert.equal((await submit(path, form)).status, 400, path + JSON.stringify(form));
+    assert.equal(JSON.stringify(await current()), kept, "a refused form changed the settings");
+    assert.equal((await submit("routes/remove", { name: "mix" })).status, 303);
+    assert.equal((await submit("models/remove", { name: "mine" })).status, 303);
+    assert.equal((await submit("providers/remove", { name: "new" })).status, 303);
+    assert.deepEqual(await current(), before);
+    assert.equal((await submit("settings/limits", { rpm: "77", days: "9" })).status, 303);
+    assert.match(await plain(await panel("keys/edit")), /name="rpm" value="77"/);
+    c = await current();
+    assert.deepEqual(c.defaults, { key_limits: { rpm: 77 }, request_retention_days: 9 });
+    const revision = /name="revision" value="(\d+)"/.exec(await plain(await panel("settings")))[1];
+    assert.equal((await submit("settings/text", { revision, config: JSON.stringify(before) })).status, 303);
+    assert.equal((await submit("settings/text", { revision, config: "{}" })).status, 400, "an old page overwrote newer settings");
+    assert.deepEqual(await current(), before);
+  },
+  async "another site cannot use the panel's forms"() {
+    const form = { name: "evil" };
+    for (const headers of [{ "sec-fetch-site": "cross-site" }, { "sec-fetch-site": "same-site" }, { "sec-fetch-site": "none" }, { origin: "http://evil.example" }, { origin: "null" }, {}]) {
+      assert.equal((await submit("keys/save", form, headers)).status, 403, JSON.stringify(headers));
+    }
+    assert.equal((await submit("keys/save", form, { origin: URL_ })).status, 200);
+    // fetch() cannot set Host, so this goes over a plain socket: a name that was pointed at this machine.
+    const answer = await new Promise((ok, no) => { const s = net.connect(PORT, "127.0.0.1", () => s.write("GET /backstage/keys HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")); let t = ""; s.on("data", d => t += d); s.on("end", () => ok(t)); s.on("error", no); });
+    assert.match(answer, /^HTTP\/1\.1 403/);
+  },
+  async "with a token the panel asks for it once"() {
+    const port = await freePort();
+    const base = `http://127.0.0.1:${port}/backstage/`;
+    const other = spawn(BIN, ["serve"], { env: { ...env, GATEWAY_ADDR: `127.0.0.1:${port}`, GATEWAY_DB: join(dir, "token.db"), GATEWAY_ADMIN_TOKEN: "open sesame", GATEWAY_WORKERS: "8" }, stdio: "ignore" });
+    try {
+      await until("the second server", () => fetch(base + "panel.css").then(r => r.ok, () => false));
+      const send = (path, form, headers = {}) => fetch(base + path, { method: "POST", redirect: "manual", headers: { "sec-fetch-site": "same-origin", ...headers }, body: new URLSearchParams(form) });
+      const get = (path, headers = {}) => fetch(base + path, { redirect: "manual", headers });
+      let r = await get("keys?done=saved");
+      assert.equal(r.status, 303);
+      r = await fetch(new URL(r.headers.get("location"), base));
+      assert.equal(new URL(r.url).pathname, "/backstage/login");
+      assert.equal(r.status, 200);
+      assert.match(await plain(r), /name="next" value="\/backstage\/keys\?done=saved"/);
+      assert.equal((await get("")).headers.get("location"), "/backstage/login");
+      assert.ok(!(await (await get("login?next=" + encodeURIComponent('"><script>alert(1)</script>'))).text()).includes("<script>alert"));
+      assert.equal((await send("keys/save", { name: "x" })).status, 401);
+      r = await send("login", { token: "wrong", next: "/backstage/keys" });
+      assert.equal(r.status, 401);
+      assert.equal(r.headers.get("set-cookie"), null);
+      assert.equal((await send("login", { token: "open sesame" }, { "sec-fetch-site": "cross-site" })).status, 403);
+      for (const next of ["https://evil.example/", "//evil.example", "/backstage/../v1", "/backstage/%2e%2e/v1", "/backstage/logout", "/v1/models", "javascript:alert(1)", "/backstage/\r\nX-Evil: 1"]) {
+        r = await send("login", { token: "open sesame", next });
+        assert.equal(r.status, 303);
+        assert.equal(r.headers.get("location"), "/backstage/", next);
+        assert.equal(r.headers.get("x-evil"), null);
+      }
+      r = await send("login", { token: "open sesame", next: "/backstage/keys" }, { "x-forwarded-proto": "https" });
+      assert.match(r.headers.get("set-cookie"), /; Secure$/);
+      r = await send("login", { token: "open sesame", next: "/backstage/keys" });
+      assert.equal(r.headers.get("location"), "/backstage/keys");
+      assert.match(r.headers.get("set-cookie"), /; HttpOnly; SameSite=Strict$/);
+      const cookie = r.headers.get("set-cookie").split(";")[0];
+      assert.equal((await get("keys", { cookie })).status, 200);
+      assert.equal((await get("keys", { cookie: cookie + "x" })).status, 303);
+      assert.equal((await get("login?next=/backstage/keys", { cookie })).headers.get("location"), "/backstage/keys");
+      assert.equal((await get("login?next=//evil.example", { cookie })).headers.get("location"), "/backstage/");
+      assert.equal((await fetch(base + "api/keys", { headers: { cookie } })).status, 401, "the cookie opens the JSON API");
+      assert.equal((await fetch(base + "api/keys", { headers: { authorization: "Bearer open sesame" } })).status, 200);
+      r = await send("logout", {}, { cookie });
+      assert.equal(r.headers.get("location"), "/backstage/login?done=signed-out");
+      assert.match(await (await get("login?done=signed-out")).text(), /You are signed out/);
+      assert.equal((await get("keys", { cookie })).status, 303);
+    } finally { other.kill("SIGTERM"); }
+  },
+  async "without a token there is nothing to sign in to"() {
+    const r = await fetch(URL_ + "/backstage/login", { redirect: "manual" });
+    assert.equal(r.status, 303);
+    assert.equal(r.headers.get("location"), "/backstage/");
   },
   async "stopping lets a stream finish, and spend survives a restart"() {
     const poor = (await (await admin("GET", "keys")).json()).find(k => k.name === "poor");

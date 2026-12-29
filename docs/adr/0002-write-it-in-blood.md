@@ -11,7 +11,7 @@ The gateway holds provider keys, keeps many streams open and should be easy to r
 
 Write all of it in [Blood](https://github.com/anomalyco/blood), with Blood's own packages for HTTP, TLS and SQLite. Treat the result as an experiment.
 
-<!-- Owner: add the reason for choosing Blood here. The repository doesn't record it. -->
+The reason is that Blood is a new language for AI agents.
 
 ## Alternatives
 

@@ -1,0 +1,182 @@
+/// The first page: what went through the gateway, and what it cost.
+namespace blood_gateway
+
+priv const HOUR_NS: i64 = 3_600_000_000_000
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// A stretch of time to look at. It starts on a whole hour or day (UTC), so that the bars of the
+/// chart add up to the numbers above it.
+pub struct Window {
+    pub name: str,
+    /// RFC 3339, or `""` for everything that is kept.
+    pub start: str = "",
+    pub by: GroupBy = .Day,
+    /// How many bars a chart has, or 0 for no chart.
+    pub bars: u64 = 0,
+    first_ns: i64 = 0,
+}
+
+pub fn Window.of(name: str, now: std.time.Timestamp) -> Window {
+    let (bars, step): (u64, i64) = match name { "7d" => (7, DAY_NS), "30d" => (30, DAY_NS), "24h" => (24, HOUR_NS), _ => (0, DAY_NS) }
+    if name == "1h" { return Window { name: "1h", start: std.time.format_rfc3339(std.time.Timestamp { ns: now.ns - HOUR_NS }) } }
+    if name == "all" { return Window { name: "all" } }
+    if bars == 0 { return Window.of("24h", now) }
+    let first = now.ns - now.ns % step - (bars.to_i64() - 1) * step
+    Window { name: name.clone(), start: std.time.format_rfc3339(std.time.Timestamp { ns: first }), by: if step == HOUR_NS { .Hour } else { .Day }, bars, first_ns: first }
+}
+
+priv fn Window.bar_name(w: Window, i: u64) -> str {
+    let step = if w.by is .Hour { HOUR_NS } else { DAY_NS }
+    let ts = std.time.format_rfc3339(std.time.Timestamp { ns: w.first_ns + i.to_i64() * step })
+    let end: u64 = if w.by is .Hour { 13 } else { 10 }
+    ts[0..end].clone()
+}
+
+priv fn metric_of(t: LogTotals, metric: str) -> u64 {
+    match metric { "errors" => t.errors, "tokens" => t.input + t.output, "cost" => t.cost_nano, _ => t.requests }
+}
+
+priv fn metric_text(n: u64, metric: str) -> str { if metric == "cost" { usd_text(n) } else { compact_text(n) } }
+
+/// The next round number, one that also halves well: 1, 2, 4, 6, 8, 10, 20, 40...
+pub fn round_up(n: u64) -> u64 {
+    let unit: u64 = 1
+    while n > unit * 10 && unit < 1_000_000_000_000_000_000 { unit *= 10 }
+    for step in [1u64, 2u64, 4u64, 6u64, 8u64, 10u64] { if n <= step * unit { return step * unit } }
+    n
+}
+
+/// Bars over time. Pointing at one shows its number; the table below holds them all.
+priv fn chart(w: Window, groups: Vec<LogGroup>, metric: str) -> html.Html {
+    let values: Vec<(str, u64)> = []
+    let most: u64 = 0
+    for i in 0..w.bars {
+        let name = w.bar_name(i)
+        let value: u64 = 0
+        for g in groups { if g.name == name { value = metric_of(g.totals, metric) } }
+        most = std.num.max(most, value)
+        values.push((name, value))
+    }
+    let top = round_up(most)
+    let slot = 100.0 / w.bars.to_f64()
+    // At most 24 pixels on a wide screen, and never touching the next one.
+    let width = std.num.min(slot * 0.55, 2.1)
+    let every: u64 = if w.bars > 24 { 5 } else if w.bars > 7 { 4 } else { 1 }
+    let drawing = html.build { b =>
+        b.element_with("svg", { t => t.attr("role", "img"); t.attr("aria-label", "${metric_title(metric)} over time. The numbers are in the table below.") }) { s =>
+            for y in [24u64, 104, 184] { s.void_element("line", [("x1", "0"), ("x2", "100%"), ("y1", "$y"), ("y2", "$y")]) }
+            for i in 0..values.len() {
+                let left = slot * i.to_f64()
+                let height = if values[i].1 == 0 { 0.0 } else { std.num.max(values[i].1.to_f64() / top.to_f64() * 160.0, 2.0) }
+                s.element_with("g", { _ => () }) { g =>
+                    g.void_element("rect", [("class", "slot"), ("x", percent(left)), ("y", "0"), ("width", percent(slot)), ("height", "184")])
+                    // The inner drawing cuts the bar off at the baseline, so only its top is round.
+                    g.element_with("svg", { t => t.attr("y", "24"); t.attr("width", "100%"); t.attr("height", "160") }) { p =>
+                        p.void_element("rect", [("class", "mark"), ("x", percent(left + (slot - width) / 2.0)), ("y", html.format_f64(160.0 - height, 1)), ("width", percent(width)), ("height", html.format_f64(if height > 0.0 { height + 4.0 } else { 0.0 }, 1)), ("rx", "4")])
+                    }
+                    if i % every == 0 { g.element("text", [("x", percent(left + slot / 2.0)), ("y", "204"), ("text-anchor", "middle")], short_name(values[i].0)) }
+                    g.element("text", [("class", "tip"), ("x", "100%"), ("y", "14"), ("text-anchor", "end")], "${long_name(values[i].0)}: ${metric_text(values[i].1, metric)}")
+                }
+            }
+        }
+    }
+    let middle = if top > 1 { metric_text(top / 2, metric) } else { "" }
+    let rows = html.each(values) { v => html"<tr><td>${long_name(v.0)}</td><td class='n'>${metric_text(v.1, metric)}</td></tr>" }
+    html"""
+        <section class="card chart"><h2>${metric_title(metric)}</h2>
+        <div class="scale" aria-hidden="true"><span>${metric_text(top, metric)}</span><span>$middle</span><span>0</span></div>$drawing
+        <details class="fold"><summary>Show as a table</summary>${table("${metric_title(metric)} over time", [("Time (UTC)", ""), (metric_title(metric), "n")], rows)}</details></section>
+        """
+}
+
+priv fn percent(n: f64) -> str { "${html.format_f64(n, 3)}%" }
+
+/// `2026-12-29T14` is `14:00` below the chart, and `2026-12-29` is `29 Dec`.
+priv fn short_name(name: str) -> str { if name.len() == 13 { "${name[11..13]}:00" } else { day_name(name) } }
+
+priv fn long_name(name: str) -> str { if name.len() == 13 { "${day_name(name[0..10].clone())}, ${name[11..13]}:00" } else { day_name(name) } }
+
+priv fn day_name(day: str) -> str {
+    let d = std.time.parse_date(day) ?? return day.clone()
+    "${std.num.parse_u64(day[8..10]) ?? 0} ${std.time.month_short(d.month)}"
+}
+
+priv fn metric_title(metric: str) -> str { match metric { "errors" => "Errors", "tokens" => "Tokens", "cost" => "Cost", _ => "Requests" } }
+
+pub fn tile(label: str, value: str, note: str) -> html.Html { html"<div class='tile'><span>$label</span><strong>$value</strong><span>$note</span></div>" }
+
+pub fn error_share(t: LogTotals) -> str {
+    if t.requests == 0 { return "none" }
+    "${html.format_f64(t.errors.to_f64() / t.requests.to_f64() * 100.0, 1)}% of requests"
+}
+
+/// A key's name for its id. Deleted or damaged rows keep their id.
+pub fn key_name(keys: Vec<ApiKey>, id: str) -> str {
+    for i in 0..keys.len() { if keys[i].id == id { return keys[i].name.clone() } }
+    id.clone()
+}
+
+pub fn Gateway.all_keys(gw: Gateway) -> Vec<ApiKey> { gw.snapshot.with { mut s => s.keys.clone() } }
+
+/// The same page with another choice of time, number or grouping.
+priv fn sum_link(range: str, metric: str, by: str) -> html.Url { link("/", [("range", range.clone()), ("show", metric.clone()), ("by", by.clone())]) }
+
+priv fn overview_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let w = Window.of(query_value(r.query, "range"), std.sys.Clock.wall())
+    if w.name == "all" || w.name == "1h" { w = Window.of("24h", std.sys.Clock.wall()) }
+    let metric = query_value(r.query, "show")
+    if metric != "errors" && metric != "tokens" && metric != "cost" { metric = "requests" }
+    let by = query_value(r.query, "by")
+    let (group, column): (GroupBy, str) = match by { "provider" => (.Provider, "Provider"), "key" => (.Key, "Key"), "app" => (.App, "App"), _ => (.Model, "Model") }
+    if group is .Model { by = "model" }
+    let f = LogFilter {}
+    f.since(w.start)
+    let (totals, over_time, groups): (LogTotals, Vec<LogGroup>, Vec<LogGroup>) = gw.db.with { mut db => (log_totals(mut db, f)?, log_groups(mut db, f, w.by)?, log_groups(mut db, f, group)?) }
+    let keys = gw.all_keys()
+
+    let ranges: Vec<(str, html.Url, bool)> = []
+    for o in [("24h", "24 hours"), ("7d", "7 days"), ("30d", "30 days")] { ranges.push((o.1.clone(), sum_link(o.0, metric, by), o.0 == w.name)) }
+    let kinds: Vec<(str, html.Url, bool)> = []
+    for o in [("model", "Model"), ("provider", "Provider"), ("key", "Key"), ("app", "App")] { kinds.push((o.1.clone(), sum_link(w.name, metric, o.0), o.0 == by)) }
+    let numbers: Vec<(str, str, str, str)> = [
+        ("requests", "Requests", count_text(totals.requests), "half within ${ms_text(totals.median_ms)}"),
+        ("errors", "Errors", count_text(totals.errors), error_share(totals)),
+        ("tokens", "Tokens", compact_text(totals.input + totals.output), "${compact_text(totals.input)} in, ${compact_text(totals.output)} out"),
+        ("cost", "Cost", usd_text(totals.cost_nano), "where a price is known"),
+    ]
+    if totals.requests == 0 { numbers[0].3 = "none yet" }
+    let tiles = html.each(numbers) { t =>
+        html"<a class='card tile' href='${sum_link(w.name, t.0, by)}' ${html.attr_if("aria-current", "true", t.0 == metric)}><span>${t.1}</span><strong>${t.2}</strong><span>${t.3}</span></a>"
+    }
+    let rows = html.each(groups) { g =>
+        let name = if group is .Key { key_name(keys, g.name) } else { g.name.clone() }
+        let search = "$by:\"${name.replace("\"", "")}\""
+        let first = if name.is_empty() { html"<span class='dim'>not named</span>" } else { html"<a href='${link("/requests", [("range", w.name.clone()), ("q", search)])}'>$name</a>" }
+        html"<tr><td>$first</td><td class='n'>${count_text(g.totals.requests)}</td><td class='n'>${count_text(g.totals.errors)}</td><td class='n'>${count_text(g.totals.input)}</td><td class='n'>${count_text(g.totals.output)}</td><td class='n'>${usd_text(g.totals.cost_nano)}</td><td class='n'>${if g.first_byte_ms == 0 { "" } else { ms_text(g.first_byte_ms) }}</td></tr>"
+    }
+    let list = if groups.is_empty() { empty_card("No requests in this time", "They appear here a moment after they finish.", html.Html.empty()) } else {
+        table("Requests by ${ascii_lower(column)}", [(column.clone(), ""), ("Requests", "n"), ("Errors", "n"), ("Input tokens", "n"), ("Output tokens", "n"), ("Cost", "n"), ("First byte", "n")], rows)
+    }
+    shown("Overview", "/", html"""
+        ${heading("Overview", "What went through the gateway. Hours and days are in UTC.", choices("Time", ranges))}
+        ${setup_steps(gw, totals.requests > 0)}
+        <div data-live><div class="tiles">$tiles</div>${chart(w, over_time, metric)}
+        <div class="block"><div class="heading"><h2>By ${ascii_lower(column)}</h2>${choices("Group by", kinds)}</div>$list</div></div>
+        """)
+}
+
+/// The way from a fresh start to a first request. It goes away once everything is done.
+priv fn setup_steps(gw: Gateway, used: bool) -> html.Html {
+    let (ready, keys): (bool, bool) = gw.snapshot.with { mut s =>
+        let any = false
+        for i in 0..s.config.providers.len() { if s.config.providers[i].problem.is_empty() { any = true } }
+        (any, s.keys.len() > 0)
+    }
+    if ready && keys { return if used { html.Html.empty() } else { notice("", "Everything is set up. Point an app at the gateway with the steps on the Connect page.") } }
+    html"""
+        <section class="card pad"><h2>Set up the gateway</h2><ol class="steps">
+        <li ${html.attr_if("class", "ok", ready)}><h2>Connect a provider</h2><p>Set <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>GEMINI_API_KEY</code> or <code>OPENROUTER_API_KEY</code> and start the gateway again, or add another provider.</p><a href="/backstage/providers">Providers</a></li>
+        <li ${html.attr_if("class", "ok", keys)}><h2>Create a key</h2><p>Each app or person gets their own, with limits of its own.</p><a href="/backstage/keys/edit">Create a key</a></li>
+        <li><h2>Point an app at the gateway</h2><p>Copy the settings for the app you use.</p><a href="/backstage/connect">Connect</a></li></ol></section><div class="block"></div>
+        """
+}

@@ -1,0 +1,171 @@
+/// How to point an app at the gateway, with everything filled in to copy.
+namespace blood_gateway
+
+/// One step: what to do, and usually something to paste.
+priv struct Step { title: str, text: str = "", label: str = "", paste: str = "", docs: str = "" }
+
+/// What goes into the snippets.
+pub struct Sample { pub base: str, pub key: str, pub model: str }
+
+/// The apps with steps of their own: an id, a name and what it is.
+pub fn recipes() -> Vec<(str, str, str)> {
+    [
+        ("claude-code", "Claude Code", "Coding agent"), ("opencode", "OpenCode", "Coding agent"), ("cline", "Cline", "Editor extension"),
+        ("roo-code", "Roo Code", "Editor extension"), ("kilo-code", "Kilo Code", "Editor extension"), ("aider", "Aider", "Coding agent"),
+        ("codex", "Codex CLI", "Coding agent"), ("pi", "pi", "Coding agent"), ("oh-my-pi", "oh-my-pi", "Coding agent"),
+        ("t3-code", "T3 Code", "Desktop app"), ("fx", "fx", "Coding agent"), ("ai-sdk", "Vercel AI SDK", "JavaScript"),
+        ("openai-sdk", "OpenAI library", "Python, JavaScript"), ("anthropic-sdk", "Anthropic library", "Python, JavaScript"), ("other", "Anything else", "Address, key, model"),
+    ]
+}
+
+/// The gateway's address as this browser reached it, which is also how apps reach it.
+pub fn base_url(gw: Gateway, r: Request) -> str {
+    let host = r.header("host")
+    let secure = r.header("x-forwarded-proto") == "https"
+    "${if secure { "https" } else { "http" }}://${if host.is_empty() { gw.options.addr.text() } else { host }}"
+}
+
+/// A model name that works here, for examples.
+pub fn Gateway.example_model(gw: Gateway) -> str {
+    let names = gw.model_names()
+    if names.is_empty() { "provider/model" } else { names[0].clone() }
+}
+
+priv fn chat_form(x: Sample, docs: str) -> Vec<Step> {
+    [
+        Step { title: "Open the extension's settings", text: "Choose \"OpenAI Compatible\" as the API provider." },
+        Step { title: "Fill in the fields", label: "Settings", paste: "Base URL: ${x.base}/v1\nAPI key:  ${x.key}\nModel:    ${x.model}", docs: docs.clone() },
+    ]
+}
+
+/// The provider entry of pi, which T3 Code reads as well.
+priv fn pi_models(x: Sample) -> Step {
+    Step {
+        title: "Add the gateway as a provider", text: "If the file has providers already, add this one to them. Add more models to the list as you need them.", label: "models.json",
+        paste: pretty("{\"providers\":{\"blood-gateway\":{\"baseUrl\":${quoted("${x.base}/v1")},\"api\":\"openai-completions\",\"apiKey\":${quoted(x.key)},\"models\":[{\"id\":${quoted(x.model)}}]}}}"),
+    }
+}
+
+priv fn steps_for(app: str, x: Sample) -> Vec<Step> {
+    let Sample { base, key, model } = x.clone()
+    match app {
+        "claude-code" => {
+            let env: Vec<str> = []
+            for v in [
+                ("ANTHROPIC_BASE_URL", base.clone()), ("ANTHROPIC_AUTH_TOKEN", key.clone()), ("ANTHROPIC_MODEL", model.clone()),
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL", model.clone()), ("ANTHROPIC_DEFAULT_SONNET_MODEL", model.clone()), ("ANTHROPIC_DEFAULT_HAIKU_MODEL", model.clone()),
+            ] { env.push("${quoted(v.0)}:${quoted(v.1)}") }
+            [
+                Step { title: "Open the settings file", text: "It is ~/.claude/settings.json. Create it if it is not there yet.", docs: "https://code.claude.com/docs/en/llm-gateway-connect" },
+                Step { title: "Add the gateway", text: "If the file has settings already, add these to them. The address has no /v1 here. Give the last three their own models if you like.", label: "settings.json", paste: pretty("{\"env\":{${std.text.join(env, ",")}}}") },
+                Step { title: "Check it", text: "Start claude and type /status. It should show the gateway's address." },
+            ]
+        },
+        "opencode" => [
+            Step { title: "Open the settings file", text: "It is ~/.config/opencode/opencode.json. Create it if it is not there yet.", docs: "https://opencode.ai/docs/providers/" },
+            Step {
+                title: "Add the gateway as a provider", text: "If the file has settings already, add these to them. Add more models to the list as you need them.", label: "opencode.json",
+                paste: pretty("{\"$$schema\":\"https://opencode.ai/config.json\",\"model\":${quoted("blood-gateway/$model")},\"provider\":{\"blood-gateway\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"Blood gateway\",\"options\":{\"baseURL\":${quoted("$base/v1")},\"apiKey\":${quoted(key)}},\"models\":{${quoted(model)}:{\"name\":${quoted(model)}}}}}}"),
+            },
+            Step { title: "Check it", text: "Start opencode and type /models. The list should have $model under Blood gateway." },
+        ],
+        "cline" => chat_form(x, "https://docs.cline.bot/provider-config/openai-compatible"),
+        "roo-code" => chat_form(x, "https://roocodeinc.github.io/Roo-Code/providers/openai-compatible/"),
+        "kilo-code" => [
+            Step { title: "Add a custom provider", text: "In Kilo Code's settings, open Providers and choose \"Custom provider\" at the bottom.", docs: "https://kilo.ai/docs/ai-providers/openai-compatible" },
+            Step { title: "Fill in the fields", label: "Custom provider", paste: "Provider ID:  blood-gateway\nProvider API: OpenAI Compatible\nBase URL:     $base/v1\nAPI key:      $key\nModel:        $model" },
+        ],
+        "aider" => [Step {
+            title: "Set the gateway in your shell", text: "Aider takes the openai/ in front away and sends the rest. It may warn that it does not know the model.", label: "Terminal",
+            paste: "export OPENAI_API_BASE=$base/v1\nexport OPENAI_API_KEY=$key\naider --model openai/$model", docs: "https://aider.chat/docs/llms/openai-compat.html",
+        }],
+        "codex" => {
+            // Codex speaks only the Responses API, which the gateway passes on to OpenAI as it is. There
+            // a model has OpenAI's own name.
+            let own = if model.starts_with("openai/") { model[7..model.len()].clone() } else { "gpt-5.4" }
+            [
+                Step { title: "Put the key in your shell", text: "Codex reads it from there. Add the line to your shell's profile to keep it.", label: "Terminal", paste: "export BLOOD_GATEWAY_KEY=$key" },
+                Step {
+                    title: "Add the gateway to ~/.codex/config.toml", text: "The first two lines go at the top of the file. Codex works with OpenAI's models only, by OpenAI's own names, because it needs the Responses API.", label: "config.toml",
+                    paste: "model = ${quoted(own)}\nmodel_provider = \"blood-gateway\"\n\n[model_providers.blood-gateway]\nname = \"Blood gateway\"\nbase_url = ${quoted("$base/openai/v1")}\nenv_key = \"BLOOD_GATEWAY_KEY\"\nwire_api = \"responses\"",
+                    docs: "https://developers.openai.com/codex/config-advanced",
+                },
+                Step { title: "Check it", text: "Start codex and type /status. It should show the gateway as the model provider." },
+            ]
+        },
+        "pi" => [
+            Step { title: "Open the models file", text: "It is ~/.pi/agent/models.json. Create it if it is not there yet.", docs: "https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/models.md" },
+            pi_models(x),
+            Step { title: "Start it", label: "Terminal", paste: "pi --provider blood-gateway --model ${quoted(model)}" },
+        ],
+        "oh-my-pi" => [
+            Step {
+                title: "Add the gateway to ~/.omp/agent/models.yml", text: "Create the file if it is not there yet. Keep the quotes around the model.", label: "models.yml",
+                paste: "providers:\n  blood-gateway:\n    baseUrl: ${quoted("$base/v1")}\n    api: openai-completions\n    apiKey: ${quoted(key)}\n    models:\n      - id: ${quoted(model)}",
+                docs: "https://github.com/can1357/oh-my-pi/blob/main/docs/models.md",
+            },
+            Step { title: "Start it", text: "It also asks smaller models for help. Set its smol and slow roles to gateway models to send those here too.", label: "Terminal", paste: "omp --model ${quoted("blood-gateway/$model")}" },
+        ],
+        "t3-code" => [
+            Step { title: "Open pi's models file", text: "T3 Code runs pi, so install pi first. The file is ~/.pi/agent/models.json. Create it if it is not there yet.", docs: "https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-pi.md" },
+            pi_models(x),
+            Step { title: "Pick it in T3 Code", text: "In Settings, Providers, enable Pi and refresh it. Then start a thread with Pi and choose blood-gateway/$model." },
+        ],
+        "fx" => [
+            Step { title: "Put the key in your shell", text: "fx reads it from there. Add the line to your shell's profile to keep it.", label: "Terminal", paste: "export BLOOD_GATEWAY_KEY=$key" },
+            Step {
+                title: "Add the gateway to ~/.fx/settings.json", text: "If the file has settings already, add these to them. Set context_window to your model's own: fx shortens a long conversation by it.", label: "settings.json",
+                paste: pretty("{\"provider\":\"blood-gateway\",\"providers\":{\"blood-gateway\":{\"protocol\":\"openai-chat-completions\",\"base_url\":${quoted("$base/v1")},\"auth\":{\"type\":\"bearer\",\"env\":\"BLOOD_GATEWAY_KEY\"},\"model_metadata\":{${quoted(model)}:{\"context_window\":128000,\"max_output_tokens\":16000,\"supports_tool_use\":true}}}},\"models\":{\"blood-gateway\":${quoted(model)}}}"),
+                docs: "https://fx.sh/docs/configure-fx/custom-model-connections",
+            },
+            Step { title: "Check it", label: "Terminal", paste: "fx doctor config" },
+        ],
+        "ai-sdk" => [
+            Step { title: "Install the packages", label: "Terminal", paste: "npm install ai @ai-sdk/openai-compatible" },
+            Step {
+                title: "Use the gateway as a provider", text: "Take this package and not @ai-sdk/openai, which calls the Responses API unless told otherwise.", label: "JavaScript",
+                paste: "import { createOpenAICompatible } from \"@ai-sdk/openai-compatible\";\nimport { streamText } from \"ai\";\n\nconst gateway = createOpenAICompatible({\n  name: \"blood-gateway\",\n  baseURL: ${quoted("$base/v1")},\n  apiKey: ${quoted(key)},\n  includeUsage: true,\n});\nconst { textStream } = streamText({ model: gateway(${quoted(model)}), prompt: \"Say hi\" });\nfor await (const text of textStream) process.stdout.write(text);",
+                docs: "https://ai-sdk.dev/providers/openai-compatible-providers",
+            },
+        ],
+        "openai-sdk" => [
+            Step { title: "In Python", label: "Python", paste: "from openai import OpenAI\n\nclient = OpenAI(base_url=${quoted("$base/v1")}, api_key=${quoted(key)})\nreply = client.chat.completions.create(\n    model=${quoted(model)},\n    messages=[{\"role\": \"user\", \"content\": \"Say hi\"}],\n)\nprint(reply.choices[0].message.content)" },
+            Step { title: "In JavaScript", label: "JavaScript", paste: "import OpenAI from \"openai\";\n\nconst client = new OpenAI({ baseURL: ${quoted("$base/v1")}, apiKey: ${quoted(key)} });\nconst reply = await client.chat.completions.create({\n  model: ${quoted(model)},\n  messages: [{ role: \"user\", content: \"Say hi\" }],\n});\nconsole.log(reply.choices[0].message.content);" },
+            Step { title: "Or without changing code", text: "The library reads these by itself.", label: "Terminal", paste: "export OPENAI_BASE_URL=$base/v1\nexport OPENAI_API_KEY=$key" },
+        ],
+        "anthropic-sdk" => [
+            Step { title: "In Python", text: "The address has no /v1: the library adds it.", label: "Python", paste: "from anthropic import Anthropic\n\nclient = Anthropic(base_url=${quoted(base)}, api_key=${quoted(key)})\nreply = client.messages.create(\n    model=${quoted(model)},\n    max_tokens=1024,\n    messages=[{\"role\": \"user\", \"content\": \"Say hi\"}],\n)\nprint(reply.content[0].text)" },
+            Step { title: "Or without changing code", text: "The library reads these by itself.", label: "Terminal", paste: "export ANTHROPIC_BASE_URL=$base\nexport ANTHROPIC_API_KEY=$key" },
+        ],
+        _ => [
+            Step { title: "Use it like OpenAI", text: "Most apps ask for an address, a key and a model. The list of models is at /v1/models.", label: "OpenAI-compatible", paste: "Base URL: $base/v1\nAPI key:  $key\nModel:    $model" },
+            Step { title: "Try it in a terminal", label: "Terminal", paste: "curl $base/v1/chat/completions \\\n  -H \"Authorization: Bearer $key\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\": ${quoted(model).replace("'", "'\\''")}, \"messages\": [{\"role\": \"user\", \"content\": \"Say hi\"}]}'" },
+            Step { title: "See who is calling", text: "Send the header X-App-Name with a name, and the log shows it next to the key." },
+        ],
+    }
+}
+
+/// The steps for one app. `id` keeps the snippets of several apps on one page apart.
+pub fn recipe_steps(app: str, id: str, x: Sample) -> html.Html {
+    let steps = html.each_indexed(steps_for(app, x)) { s, i =>
+        let paste = if s.paste.is_empty() { html.Html.empty() } else { snippet("$id-$i", s.label, s.paste) }
+        let docs = if s.docs.is_empty() { html.Html.empty() } else { html"<p><a href='${s.docs}' target='_blank' rel='noopener noreferrer'>Its own guide</a></p>" }
+        html"<li><h2>${s.title}</h2>${if s.text.is_empty() { html.Html.empty() } else { html"<p>${s.text}</p>" }}$paste$docs</li>"
+    }
+    html"<ol class='steps'>$steps</ol>"
+}
+
+priv fn connect_page(gw: Gateway, r: Request) -> Answer {
+    let model = query_value(r.query, "model").trim()
+    if model.is_empty() { model = gw.example_model() }
+    let app = query_value(r.query, "app")
+    let known = recipes()
+    if known.find_index({ a => a.0 == app }).is_none() { app = known[0].0.clone() }
+    let cards = html.each(known) { a => html"<a href='${link("/connect", [("app", a.0.clone()), ("model", model.clone())])}' ${html.attr_if("aria-current", "true", a.0 == app)}>${app_logo(a.0)}<span>${a.1}<small>${a.2}</small></span></a>" }
+    shown("Connect", "/connect", html"""
+        ${heading("Connect", "Pick an app, then copy each step.", html"<form class='filters' method='get' action='/backstage/connect'>${hidden("app", app)}<input name='model' value='$model' list='models' aria-label='Model' placeholder='Model'><button>Use this model</button></form>")}
+        ${suggestions("models", gw.suggested_names())}<div class="apps">$cards</div>
+        <p>Put a key in place of <code>your-gateway-key</code>. The gateway shows a key only when you <a href="/backstage/keys/edit">create it</a>.</p>
+        ${recipe_steps(app, "step", Sample { base: base_url(gw, r), key: "your-gateway-key", model: model.clone() })}
+        """)
+}

@@ -1,0 +1,68 @@
+/// Changing one entry of the configuration's text, and leaving the rest as its owner wrote it.
+namespace blood_gateway
+
+priv fn broken() -> ConfigError { ConfigError { message: "the configuration must be a JSON object" } }
+
+/// `text`, checked to be one JSON object. No text at all is an empty one.
+priv fn object_text(text: str) -> str fails { ConfigError } {
+    if text.trim().is_empty() { return "{}" }
+    if !is_json_object(text) { fail broken() }
+    text.clone()
+}
+
+/// The object `text` with `key` set to the raw JSON `value`, or without `key` for `None`. Other
+/// fields keep their place, and a new one goes last.
+pub fn set_field(text: str, key: str, value: Option<str>) -> str fails { ConfigError } {
+    let source = object_text(text)?
+    let doc = std.json.Doc.parse(source) ?? fail broken()
+    let root = doc.root()
+    let fields: Vec<str> = []
+    let placed = false
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if !f.key_eq(key) { fields.push("${quoted(f.key_str())}:${std.text.from_utf8_lossy(f.value.raw_bytes())}"); continue }
+        if placed { continue }
+        placed = true
+        if value is .Some(v) { fields.push("${quoted(key)}:$v") }
+    }
+    if !placed { if value is .Some(v) { fields.push("${quoted(key)}:$v") } }
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// The raw JSON at `key`, or `""`.
+pub fn get_field(text: str, key: str) -> str fails { ConfigError } {
+    let source = object_text(text)?
+    let doc = std.json.Doc.parse(source) ?? fail broken()
+    json_raw(doc.root(), key)
+}
+
+/// The entry called `name` in the list `section` (`providers` or `models`), or `""`.
+pub fn list_entry(text: str, section: str, name: str) -> str fails { ConfigError } {
+    let source = object_text(text)?
+    let doc = std.json.Doc.parse(source) ?? fail broken()
+    let .Some(list) = doc.root().get(section) else { return "" }
+    let it = list.elems()
+    while it.next(list) is .Some(e) { if json_text(e, "name") == name { return std.text.from_utf8_lossy(e.raw_bytes()) } }
+    ""
+}
+
+/// Replaces the entry called `name` in a list, adds it at the end, or removes it for `None`.
+pub fn set_list_entry(text: str, section: str, name: str, entry: Option<str>) -> str fails { ConfigError } {
+    let items: Vec<str> = []
+    let placed = false
+    let source = object_text(text)?
+    let doc = std.json.Doc.parse(source) ?? fail broken()
+    if doc.root().get(section) is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            if json_text(e, "name") != name { items.push(std.text.from_utf8_lossy(e.raw_bytes())); continue }
+            placed = true
+            if entry is .Some(v) { items.push(v.clone()) }
+        }
+    }
+    if !placed { if entry is .Some(v) { items.push(v.clone()) } }
+    set_field(text, section, .Some("[${std.text.join(items, ",")}]"))?
+}
+
+/// The configuration as people like to read it.
+pub fn pretty(text: str) -> str { std.json.format_pretty(text) ?? text.clone() }

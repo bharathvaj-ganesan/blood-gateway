@@ -31,7 +31,13 @@ Then point your tools at it, with the `bgw_...` key:
 | OpenAI libraries | `http://127.0.0.1:8080/v1` |
 | Anthropic libraries, Claude Code | `http://127.0.0.1:8080` |
 
-Models are named `provider/model`, such as `openai/gpt-4o-mini`. The admin page is at `http://127.0.0.1:8080/backstage/`.
+Models are named `provider/model`, such as `openai/gpt-4o-mini`. The admin panel is at `http://127.0.0.1:8080/backstage/`.
+
+![The panel's overview: requests, errors, tokens and cost of the last 30 days, a bar for each day, and a table by model.](docs/panel.png)
+
+The panel shows usage and every request, and changes keys, providers, models, routes and settings. Its Connect page has the steps for Claude Code, Codex, OpenCode, pi, Cline and others.
+
+Set `GATEWAY_ADMIN_TOKEN` to put the panel behind a login page. Without it, the panel opens only on this machine, and to anyone who uses it.
 
 ## What it does
 
@@ -64,6 +70,16 @@ It runs without any. To add providers, model names, prices and fallbacks, start 
 Red is the path of a request. It works from memory and never waits for SQLite.
 
 The reasons behind the design are in the [decision records](docs/adr/README.md).
+
+## Performance
+
+Compared with [tiny-ai-gateway](https://github.com/AshikNesin/tiny-ai-gateway), a similar gateway written in Go that inspired this one.
+
+![Bar charts comparing the two gateways. Of 100, 200, 400 and 1,000 streams opened at once, tiny-ai-gateway finishes all of them. blood-gateway finishes 100, 200, 256 and 256 with its default 128 workers, and 100, 200, 400 and 480 with 240 workers. Memory after starting: 41 MB for tiny-ai-gateway, 14 MB for blood-gateway. Memory with 100 streams open: 49 MB and 26 MB. CPU time per streamed request: 1.2 ms and 0.8 ms. Delay added to a streamed request: 0.2 ms and 0.3 ms.](docs/performance.png)
+
+- blood-gateway uses less memory and CPU. tiny-ai-gateway handles far more streams at once.
+- In blood-gateway each open stream takes one worker. As many again wait for a free one, and the rest get a `503`. `GATEWAY_WORKERS` sets the number, up to 240.
+- Measured on one M4 Pro Mac on 29 December 2026, with new databases for the memory figures. The provider was a fake one on the same machine, without TLS. blood-gateway opens a new connection for each request, so a real provider adds a delay that isn't shown here.
 
 ## License
 

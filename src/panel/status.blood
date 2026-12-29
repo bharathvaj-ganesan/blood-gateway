@@ -1,0 +1,34 @@
+/// How the gateway itself is doing.
+namespace blood_gateway
+
+priv fn status_page(gw: Gateway) -> Answer needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let queued = gw.rows.len()
+    let waiting = gw.conns.len()
+    let prices: u64 = gw.prices.with { mut p => p.len() }
+    let (running, held, dropped, no_worker, health, counts): (u64, u64, u64, u64, Vec<(str, Health)>, Vec<(str, u64)>) = gw.live.with { mut l =>
+        let n: u64 = 0
+        for m in l.meters.values_view() { n += m.running }
+        let states = [(id.clone(), l.health.lookup_str(id) ?? Health {}) for id in l.health.keys()]
+        let series = [(name.clone(), l.counts.lookup_str(name) ?? 0) for name in l.counts.keys()]
+        (n, l.body_bytes, l.counts.lookup_str("gateway_log_rows_dropped_total") ?? 0, l.counts.lookup_str("gateway_refused_total{reason=\"no_worker\"}") ?? 0, states, series)
+    }
+    counts.sort_by { a, b => a.0.cmp(b.0) }
+    let rows = html.each(health) { h =>
+        let pause = (h.1.until.saturating_sub(now) + 999_999_999) / 1_000_000_000
+        let cause = match h.1.cause { "rate_limited" => "rate limit reached", "upstream_auth" => "key refused", "failures" => "failed 5 times in a row", other => other }
+        html"<tr><td>${h.0}</td><td>${if pause > 0 { pill("bad", "paused for $pause s") } else { pill("good", "in use") }}${if pause > 0 { html"<small>$cause</small>" } else { html.Html.empty() }}</td><td class='n'>${count_text(h.1.requests)}</td><td class='n'>${count_text(h.1.errors)}</td></tr>"
+    }
+    let list = if health.is_empty() { empty_card("Nothing used yet", "Each model and provider key shows up here once a request went to it.", html.Html.empty()) } else {
+        table("Models and provider keys since the start", [("Model or provider key", ""), ("State", ""), ("Requests", "n"), ("Errors", "n")], rows)
+    }
+    let series = html.each(counts) { c => html"<tr><td class='mono'>${c.0}</td><td class='n'>${count_text(c.1)}</td></tr>" }
+    let open_side = if gw.options.admin_token.is_empty() { notice("warn", "This panel has no password, because GATEWAY_ADMIN_TOKEN is not set. Every program on this machine can use it. Set the token before you put a proxy or tunnel in front of the gateway.") } else { html.Html.empty() }
+    shown("Status", "/status", html"""
+        ${heading("Status", "The gateway since it was started.", html.Html.empty())}$open_side
+        <div data-live><div class="card strip">${tile("Running now", count_text(running), "of ${gw.options.workers} at once")}${tile("Waiting", count_text(waiting), "connections without a worker")}${tile("Turned away", count_text(no_worker), "because all were busy")}${tile("Log", count_text(queued), "rows to write, ${count_text(dropped)} lost")}${tile("Held", "${held / 1_048_576} MB", "of request bodies")}</div>
+        <section class="block"><h2>Models and provider keys</h2>$list</section></div>
+        <section class="block"><h2>This gateway</h2><div class="card pad"><dl><dt>Version</dt><dd>$VERSION</dd><dt>Address</dt><dd>${gw.options.addr.text()}</dd><dt>Database</dt><dd>${gw.options.db_path}</dd><dt>List prices</dt><dd>${if gw.options.catalog { "${count_text(prices)} models, from models.dev" } else { "${count_text(prices)} models, no longer fetched" }}</dd></dl></div></section>
+        <details class="fold"><summary>Counters</summary>${table("Counters", [("Series, as at /backstage/metrics", ""), ("Value", "n")], series)}</details>
+        """)
+}

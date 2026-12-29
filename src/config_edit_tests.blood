@@ -1,0 +1,20 @@
+namespace blood_gateway
+
+test "one entry changes and the rest stays as it was" {
+    let text = "{\"zeta\": 1.50, \"providers\": [{\"name\": \"a\", \"timeouts\": {\"idle\": \"5s\"}}, {\"name\": \"b\"}], \"routes\": {\"r\": {}}}"
+    assert list_entry(text, "providers", "a")? == "{\"name\": \"a\", \"timeouts\": {\"idle\": \"5s\"}}"
+    assert list_entry(text, "providers", "c")? == "" && list_entry(text, "models", "a")? == ""
+    let changed = set_list_entry(text, "providers", "a", .Some(set_field(list_entry(text, "providers", "a")?, "kind", .Some("\"gemini\""))?))?
+    assert changed == "{\"zeta\":1.50,\"providers\":[{\"name\":\"a\",\"timeouts\":{\"idle\": \"5s\"},\"kind\":\"gemini\"},{\"name\": \"b\"}],\"routes\":{\"r\": {}}}"
+    assert set_list_entry(text, "providers", "a", .None)? == "{\"zeta\":1.50,\"providers\":[{\"name\": \"b\"}],\"routes\":{\"r\": {}}}"
+    assert set_list_entry("", "models", "m", .Some("{}"))? == "{\"models\":[{}]}"
+}
+
+test "fields are set, replaced once and removed" {
+    assert set_field("{\"a\":1,\"b\":2,\"a\":3}", "a", .Some("9"))? == "{\"a\":9,\"b\":2}"
+    assert set_field("{\"a\":1,\"b\":2}", "a", .None)? == "{\"b\":2}"
+    assert set_field("{}", "é\"", .Some("null"))? == "{\"é\\\"\":null}"
+    assert get_field("{\"a\":{\"b\":[1]}}", "a")? == "{\"b\":[1]}" && get_field("", "a")? == ""
+    let refused = try { let _ = set_field("[1]", "a", .None)?; false } catch { ConfigError { .. } => true }
+    assert refused
+}

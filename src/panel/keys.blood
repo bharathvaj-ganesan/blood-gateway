@@ -1,0 +1,145 @@
+/// Gateway keys: who has one, what each may do, and what it spent.
+namespace blood_gateway
+
+priv fn keys_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let keys = gw.all_keys()
+    // Revoked keys stay, for the log, but at the end.
+    let order = [i for i in 0..keys.len() if !keys[i].revoked]
+    for i in 0..keys.len() { if keys[i].revoked { order.push(i) } }
+    let rows = html.each(order) { i =>
+        let k = keys[i].clone()
+        let spent: u64 = gw.live.with { mut l => match l.meters.get_view_str(k.id) { .Some(m) => m.spent, .None => 0 } }
+        let limits: Vec<str> = []
+        if k.limits.rpm > 0 { limits.push("${count_text(k.limits.rpm)} requests/min") }
+        if k.limits.tpm > 0 { limits.push("${compact_text(k.limits.tpm)} tokens/min") }
+        if k.limits.concurrency > 0 { limits.push("${k.limits.concurrency} at once") }
+        let models = match k.models { .Some(list) => if list.is_empty() { "none" } else { std.text.join(list, ", ") }, .None => "all" }
+        let state = if k.revoked { pill("bad", "revoked") } else if k.expires_ns != 0 && now.ns >= k.expires_ns { pill("bad", "expired") }
+            else if k.budget_nano > 0 && spent >= k.budget_nano { pill("warn", "budget used up") } else { pill("good", "active") }
+        let actions = if k.revoked { html.Html.empty() } else {
+            html"<div class='row-actions'><a class='button' href='${link("/keys/edit", [("id", k.id.clone())])}'>Edit</a>${careful_button("Revoke", "${k.name} stops working at once, for good.", link("/keys/revoke", []), hidden("id", k.id))}</div>"
+        }
+        let expires = if k.expires_ns == 0 { html.Html.empty() } else { html"<small>until ${date_of(k.expires_ns)}</small>" }
+        html"<tr><td>${k.name}<small class='mono'>${k.id}</small></td><td>$state$expires</td><td class='wrap'>$models</td><td>${if limits.is_empty() { html"<span class='dim'>none</span>" } else { html"${std.text.join(limits, ", ")}" }}</td><td>${usd_text(spent)}${if k.budget_nano == 0 { html"<span class='dim'>, no budget</span>" } else { html"<span class='dim'> of ${usd_text(k.budget_nano)}</span>" }}${budget_bar(spent, k.budget_nano)}</td><td class='dim'>${time_tag(k.created, now)}</td><td>$actions</td></tr>"
+    }
+    let list = if keys.is_empty() { empty_card("No keys yet", "An app needs one to use the gateway.", button_link("Create a key", link("/keys/edit", []))) } else {
+        table("Keys", [("Name", ""), ("State", ""), ("Models", ""), ("Limits", ""), ("Spent this month", ""), ("Created", ""), ("", "")], rows)
+    }
+    shown("Keys", "/keys", html"""
+        ${heading("Keys", "Apps use a gateway key instead of a provider's. Each has its own models, limits and monthly budget.", button_link("Create a key", link("/keys/edit", [])))}
+        ${done_notice(query_value(r.query, "done"))}<div data-live>$list</div>
+        """)
+}
+
+priv fn ApiKey.allows_nothing(k: ApiKey) -> bool { match k.models { .Some(list) => list.is_empty(), .None => false } }
+
+/// The day of a time in nanoseconds, or `""` for 0.
+priv fn date_of(ns: i64) -> str { if ns == 0 { "" } else { std.time.format_rfc3339(std.time.Timestamp { ns })[0..10].clone() } }
+
+/// What the key form holds, whether it comes from a key or from what someone typed.
+priv struct KeyForm { id: str = "", name: str = "", models: str = "", budget: str = "", rpm: str = "", tpm: str = "", concurrency: str = "", expires: str = "", no_models: bool = false }
+
+priv fn number_text(n: u64) -> str { if n == 0 { "" } else { "$n" } }
+
+priv fn edit_key_page(gw: Gateway, r: Request) -> Answer fails { BadRequest } {
+    let id = query_value(r.query, "id")
+    if id.is_empty() {
+        let base = gw.snapshot.with { mut s => s.config.key_limits }
+        return key_form_page(gw, KeyForm { rpm: number_text(base.rpm), tpm: number_text(base.tpm), concurrency: number_text(base.concurrency) }, "")
+    }
+    let k = gw.find_key(id)?
+    key_form_page(gw, KeyForm {
+        id, name: k.name.clone(), models: match k.models { .Some(list) => std.text.join(list, "\n"), .None => "" },
+        budget: if k.budget_nano == 0 { "" } else { decimal_text(k.budget_nano) },
+        rpm: number_text(k.limits.rpm), tpm: number_text(k.limits.tpm), concurrency: number_text(k.limits.concurrency), expires: date_of(k.expires_ns),
+        no_models: k.allows_nothing(),
+    }, "")
+}
+
+priv fn Gateway.find_key(gw: Gateway, id: str) -> ApiKey fails { BadRequest } {
+    for k in gw.all_keys() { if k.id == id { return k.clone() } }
+    fail BadRequest { message: "There is no key with that id." }
+}
+
+priv fn key_form_page(gw: Gateway, k: KeyForm, wrong: str) -> Answer {
+    let title = if k.id.is_empty() { "Create a key" } else { "Edit ${k.name}" }
+    let whole = html.Attrs.new().set("min", "0").set("step", "1")
+    let main = html"""
+        ${heading(title, "Leave a limit empty for none.", html.Html.empty())}${notice("bad", wrong)}
+        <form class="card" method="post" action="/backstage/keys/save">${hidden("id", k.id)}
+        ${field("Name", "name", k.name, .Text, "Who or what uses it, such as claude-code or a person's name.", html.Attrs.new().flag("required").set("maxlength", "200"))}
+        ${area_field("Models it may use", "models", k.models, 3, if k.no_models { "One per line. This key may use none now, and that stays while this is empty. Write * for all of them." } else { "One per line. Empty allows all of them; openai/* allows one provider." })}
+        <div class="fields">${field("Budget a month ($$)", "budget", k.budget, .Number, "Counted in calendar months, UTC.", html.Attrs.new().set("min", "0").set("step", "any"))}
+        ${field("Requests per minute", "rpm", k.rpm, .Number, "", whole)}${field("Tokens per minute", "tpm", k.tpm, .Number, "", whole)}${field("Requests at once", "concurrency", k.concurrency, .Number, "", whole)}
+        ${field("Expires on", "expires", k.expires, .Date, "The key stops at the start of this day, UTC.", html.Attrs.new())}</div>
+        <div class="actions"><button class="strong">${if k.id.is_empty() { "Create key" } else { "Save" }}</button><a class="button" href="/backstage/keys">Cancel</a></div></form>
+        <details class="fold"><summary>Names of models</summary><div class="card pad"><p>${std.text.join(gw.configured_names(), ", ")}</p><p>A provider's own models are called provider/model.</p></div></details>
+        """
+    .Page { status: if wrong.is_empty() { 200 } else { 400 }, title, here: "/keys", main }
+}
+
+priv fn save_key(gw: Gateway, r: Request, form: Form) -> Answer needs { Io, std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+    let id = form.text("id")
+    let typed = KeyForm {
+        id: id.clone(), name: form.text("name"), models: form.text("models"), budget: form.text("budget"), rpm: form.text("rpm"),
+        tpm: form.text("tpm"), concurrency: form.text("concurrency"), expires: form.text("expires"),
+    }
+    let old: Option<ApiKey> = if id.is_empty() { .None } else { .Some(gw.find_key(id)?) }
+    if old is .Some(k) { typed.no_models = k.allows_nothing() }
+    let made: (ApiKey, str) = try { key_from(gw, form, old)? } catch { BadRequest { message } => return key_form_page(gw, typed, message) }
+    let (key, full) = made
+    if old.is_some() {
+        let _ = gw.db.with { mut db => update_key(mut db, key)? }
+        gw.reload()?
+        return .Go { to: link("/keys", [("done", "saved")]) }
+    }
+    gw.db.with { mut db => insert_key(mut db, key)? }
+    gw.reload()?
+    new_key_page(gw, r, key, full)
+}
+
+/// The key a form describes. For a new one the second value is its full text.
+priv fn key_from(gw: Gateway, form: Form, old: Option<ApiKey>) -> (ApiKey, str) needs { std.sys.Random, std.sys.Clock } fails { BadRequest } {
+    let names = names_in(form.text("models"))
+    let q = KeyRequest {
+        name: form.text("name"), models: if names.is_empty() { .None } else { .Some(names) },
+        limits: Limits {
+            rpm: form.number("rpm", "Requests per minute", 1_000_000_000)?, tpm: form.number("tpm", "Tokens per minute", 1_000_000_000)?,
+            concurrency: form.number("concurrency", "Requests at the same time", 1_000_000)?,
+            max_body_bytes: match old { .Some(k) => k.limits.max_body_bytes, .None => gw.snapshot.with { mut s => s.config.key_limits.max_body_bytes } },
+        },
+        budget_usd: form.dollars("budget", "The budget")?, expires: form.text("expires"),
+    }
+    let .Some(k) = old else { return make_key(q)? }
+    // The form shows only the day. An expiry nobody touched keeps its time, even one that has passed.
+    let same_day = q.expires == date_of(k.expires_ns)
+    if same_day { q.expires = "" }
+    let expires_ns = check_key_request(q)?
+    let changed = k.clone()
+    changed.name = q.name.trim()
+    // An empty list means no model at all. Saving another field must not turn that into all of them.
+    if !(k.allows_nothing() && q.models.is_none()) { changed.models = q.models.clone() }
+    changed.limits = q.limits
+    changed.budget_nano = nano_of_usd(q.budget_usd)
+    if !same_day { changed.expires_ns = expires_ns }
+    (changed, "")
+}
+
+/// Shows a new key's full text, for the only time.
+priv fn new_key_page(gw: Gateway, r: Request, key: ApiKey, full: str) -> Answer {
+    let sample = Sample { base: base_url(gw, r), key: full.clone(), model: gw.example_model() }
+    let apps = html.each_indexed(recipes()) { a, i => html"<details class='fold app'><summary>${app_logo(a.0)}${a.1}</summary>${recipe_steps(a.0, "new$i", sample)}</details>" }
+    shown("Key created", "/keys", html"""
+        ${heading("Key created for ${key.name}", "Copy it now. The gateway keeps only a hash of it and cannot show it again.", button_link("Done", link("/keys", [])))}
+        ${snippet("new-key", "Gateway key", full)}
+        <section class="block"><h2>Use it in an app</h2><p>These steps already hold the new key.</p>$apps</section>
+        """)
+}
+
+priv fn revoke(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+    let found: bool = gw.db.with { mut db => revoke_key(mut db, form.text("id"))? }
+    if !found { fail BadRequest { message: "There is no key with that id." } }
+    gw.reload()?
+    .Go { to: link("/keys", [("done", "revoked")]) }
+}

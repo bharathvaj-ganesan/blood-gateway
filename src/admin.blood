@@ -1,4 +1,4 @@
-/// The operator's side, under `/backstage/`: a small page, its API, and metrics.
+/// The operator's side, under `/backstage/`: its JSON API and metrics. The pages are in `panel/`.
 namespace blood_gateway
 
 /// What an operator asks for when making a key.
@@ -11,8 +11,8 @@ pub struct KeyRequest {
     pub expires: str = "",
 }
 
-/// Makes a key. The second value is its full text, which is not kept anywhere.
-pub fn make_key(q: KeyRequest) -> (ApiKey, str) needs { std.sys.Random, std.sys.Clock } fails { BadRequest } {
+/// Checks what someone asked for, and returns when the key expires: nanoseconds since 1970, or 0.
+pub fn check_key_request(q: KeyRequest) -> i64 needs { std.sys.Clock } fails { BadRequest } {
     let bad: BadRequest = BadRequest { message: "" }
     if q.name.trim().is_empty() || q.name.len() > 200 { fail BadRequest { message: "a key needs a name of 1 to 200 characters" } }
     if !(q.budget_usd >= 0.0 && q.budget_usd < 1_000_000.0) { fail BadRequest { message: "the budget must be between 0 and 999999 dollars" } }
@@ -24,6 +24,12 @@ pub fn make_key(q: KeyRequest) -> (ApiKey, str) needs { std.sys.Random, std.sys.
         expires_ns = try { std.time.parse_rfc3339(text)?.ns } catch { std.Malformed { .. } => fail bad }
         if expires_ns <= std.sys.Clock.wall().ns { fail BadRequest { message: "that expiry has already passed" } }
     }
+    expires_ns
+}
+
+/// Makes a key. The second value is its full text, which is not kept anywhere.
+pub fn make_key(q: KeyRequest) -> (ApiKey, str) needs { std.sys.Random, std.sys.Clock } fails { BadRequest } {
+    let expires_ns = check_key_request(q)?
     let (full, id) = try { new_key_text()? } catch { _ => fail BadRequest { message: "the system gave no random numbers" } }
     let (_, secret) = try { split_key(full)? } catch { Refusal { message, .. } => fail BadRequest { message } }
     let key = ApiKey {
@@ -69,25 +75,25 @@ priv fn admin_refusal(gw: Gateway, r: Request) -> Option<(u16, str)> {
         if std.crypto.ct_eq(hash_secret(token), hash_secret(gw.options.admin_token)) { return .None }
         return .Some((401, "send the admin token as Authorization: Bearer"))
     }
+    if open_side_refusal(gw, r) is .Some(why) { return .Some((403, why)) }
+    if r.header("x-requested-with") != "blood-gateway" { return .Some((403, "send the header X-Requested-With: blood-gateway")) }
+    .None
+}
+
+/// Why the operator's side is closed to this request while there is no admin token.
+pub fn open_side_refusal(gw: Gateway, r: Request) -> Option<str> {
     let own = gw.options.addr.text()
-    if !own.starts_with("127.") && !own.starts_with("[::1]") { return .Some((403, "the admin side is off: set GATEWAY_ADMIN_TOKEN to use it on a public address")) }
+    if !own.starts_with("127.") && !own.starts_with("[::1]") { return .Some("the admin side is off: set GATEWAY_ADMIN_TOKEN to use it on a public address") }
     let host = ascii_lower(r.header("host"))
     let colon = host.find(":") ?? host.len()
     let name = if host.starts_with("[::1]") { "localhost" } else { host[0..colon].clone() }
-    if name != "localhost" && name != "127.0.0.1" { return .Some((403, "the admin side without a token answers only to localhost")) }
-    if r.header("x-requested-with") != "blood-gateway" { return .Some((403, "send the header X-Requested-With: blood-gateway")) }
+    if name != "localhost" && name != "127.0.0.1" { return .Some("the admin side without a token answers only to localhost") }
     .None
 }
 
 pub fn admin(gw: Gateway, mut conn: Conn, r: Request) needs { Io, std.sys.Fs } {
     let path = r.path[10..r.path.len()].clone()
-    if path == "/" && (r.method == "GET" || r.method == "HEAD") {
-        let _ = conn.respond(200, [
-            ("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff"),
-            ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
-        ], ADMIN_PAGE)
-        return
-    }
+    if !path.starts_with("/api/") && path != "/metrics" { return panel(gw, mut conn, r, path) }
     if admin_refusal(gw, r) is .Some(no) { return reply_json(mut conn, no.0, admin_error(no.1)) }
     let body: Vec<u8> = match conn.read_body(r, 4_194_304) {
         .Whole { body } => body,

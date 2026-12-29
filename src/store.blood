@@ -232,3 +232,108 @@ priv fn rows_json(rows: bsqlite.RowSet, names: [str]) -> str {
     out.push("]")
     out
 }
+
+// Reading the log for the panel
+
+/// Sums over some requests.
+@derive(Copy, Eq, Show)
+pub struct LogTotals {
+    pub requests: u64 = 0,
+    pub errors: u64 = 0,
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cost_nano: u64 = 0,
+    pub median_ms: u64 = 0,
+    pub p95_ms: u64 = 0,
+}
+
+/// The same sums for one model, provider, key, app, hour or day.
+@derive(Eq, Show)
+pub struct LogGroup { pub name: str, pub totals: LogTotals, pub first_byte_ms: u64 = 0 }
+
+priv const SUMS: str = "COUNT(*), SUM(CASE WHEN $IS_ERROR THEN 1 ELSE 0 END), SUM(input_tokens), SUM(output_tokens), SUM(cost_nano)"
+
+priv fn totals_at(rows: bsqlite.RowSet, r: u64, c: u64) -> LogTotals {
+    LogTotals {
+        requests: cell_count(rows, r, c), errors: cell_count(rows, r, c + 1), input: cell_count(rows, r, c + 2),
+        output: cell_count(rows, r, c + 3), cost_nano: cell_count(rows, r, c + 4),
+    }
+}
+
+pub fn log_totals(mut db: bsqlite.Database, f: LogFilter) -> LogTotals needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t = totals_at(db.query_params("SELECT $SUMS FROM requests WHERE ${f.sql}", f.values)?, 0, 0)
+    if t.requests == 0 { return t }
+    for share in [50u64, 95u64] {
+        let at = (t.requests - 1) * share / 100
+        let ms = cell_count(db.query_params("SELECT total_ms FROM requests WHERE ${f.sql} ORDER BY total_ms LIMIT 1 OFFSET $at", f.values)?, 0, 0)
+        if share == 50 { t.median_ms = ms } else { t.p95_ms = ms }
+    }
+    t
+}
+
+/// What requests can be grouped by.
+@derive(Copy, Eq, Show)
+pub enum GroupBy { Model, Provider, Key, App, Hour, Day }
+
+/// Sums per group: the busiest first, and hours and days in order.
+pub fn log_groups(mut db: bsqlite.Database, f: LogFilter, by: GroupBy) -> Vec<LogGroup> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (column, order) = match by {
+        .Model => ("route", "2 DESC, 1"), .Provider => ("provider", "2 DESC, 1"), .Key => ("key_id", "2 DESC, 1"), .App => ("app", "2 DESC, 1"),
+        .Hour => ("substr(ts, 1, 13)", "1"), .Day => ("substr(ts, 1, 10)", "1"),
+    }
+    let rows = db.query_params("SELECT $column, $SUMS, AVG(CASE WHEN first_byte_ms > 0 THEN first_byte_ms END) FROM requests WHERE ${f.sql} GROUP BY 1 ORDER BY $order LIMIT 200", f.values)?
+    let out: Vec<LogGroup> = []
+    for r in 0..rows.len() {
+        let wait: f64 = match rows.cell(r, 6) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        out.push(LogGroup { name: cell_text(rows, r, 0), totals: totals_at(rows, r, 1), first_byte_ms: (wait + 0.5).to_u64() })
+    }
+    out
+}
+
+/// Logged requests, newest first. Their failed attempts are left out: see [[read_request]].
+pub fn log_rows(mut db: bsqlite.Database, f: LogFilter, limit: u64, offset: u64) -> Vec<RequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT id, ts, key_id, app, mode, path, route, provider, upstream, status, stream, error_type, error_message, attempts, input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens, estimated, cost_nano, price_source, first_byte_ms, total_ms FROM requests WHERE ${f.sql} ORDER BY ts DESC, id DESC LIMIT $limit OFFSET $offset", f.values)?
+    let out: Vec<RequestRow> = []
+    for r in 0..rows.len() {
+        out.push(RequestRow {
+            id: cell_text(rows, r, 0), ts: cell_text(rows, r, 1), key_id: cell_text(rows, r, 2), app: cell_text(rows, r, 3),
+            mode: cell_text(rows, r, 4), path: cell_text(rows, r, 5), route: cell_text(rows, r, 6), provider: cell_text(rows, r, 7),
+            upstream: cell_text(rows, r, 8), status: cell_count(rows, r, 9).to_u16(), stream: cell_int(rows, r, 10) != 0,
+            error_type: cell_text(rows, r, 11), error_message: cell_text(rows, r, 12), attempts: cell_count(rows, r, 13),
+            usage: Usage {
+                input: cell_count(rows, r, 14), output: cell_count(rows, r, 15), cached: cell_count(rows, r, 16),
+                cache_write: cell_count(rows, r, 17), reasoning: cell_count(rows, r, 18), estimated: cell_int(rows, r, 19) != 0,
+            },
+            cost_nano: cell_count(rows, r, 20), price_source: cell_text(rows, r, 21), first_byte_ms: cell_count(rows, r, 22), total_ms: cell_count(rows, r, 23),
+        })
+    }
+    out
+}
+
+/// One logged request with its failed attempts.
+pub fn read_request(mut db: bsqlite.Database, id: str) -> Option<RequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let f = LogFilter {}
+    f.add("id = ?", [t(id)])
+    let found = log_rows(mut db, f, 1, 0)?
+    let q = found.pop() ?? return .None
+    let rows = db.query_params("SELECT provider, upstream, class, status, message, ms FROM attempts WHERE request_id = ?1 ORDER BY n", [t(id)])?
+    for r in 0..rows.len() {
+        q.failures.push(AttemptRow {
+            provider: cell_text(rows, r, 0), upstream: cell_text(rows, r, 1), class: cell_text(rows, r, 2),
+            status: cell_count(rows, r, 3).to_u16(), message: cell_text(rows, r, 4), ms: cell_count(rows, r, 5),
+        })
+    }
+    .Some(q)
+}
+
+/// Changes what a key is called and may do. Its secret and its spend stay. Returns whether there is one with that id.
+pub fn update_key(mut db: bsqlite.Database, k: ApiKey) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let changed = tx.exec_params("UPDATE keys SET name = ?2, models = ?3, rpm = ?4, tpm = ?5, concurrency = ?6, max_body_bytes = ?7, budget_nano = ?8, expires_ns = ?9 WHERE id = ?1", [
+            t(k.id), t(k.name), models_text(k.models), n(k.limits.rpm), n(k.limits.tpm), n(k.limits.concurrency),
+            n(k.limits.max_body_bytes), n(k.budget_nano), .Int(k.expires_ns),
+        ])?
+        bump_revision(mut tx)?
+        changed > 0
+    }?
+}

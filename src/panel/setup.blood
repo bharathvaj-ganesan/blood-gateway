@@ -1,0 +1,462 @@
+/// Providers, models, routes and settings: the configuration, a form at a time.
+///
+/// A form changes only the fields it shows. Everything else in an entry stays as it is in the text,
+/// which the settings page shows whole.
+namespace blood_gateway
+
+priv fn Gateway.config_text(gw: Gateway) -> (str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    gw.db.with { mut db => (read_meta(mut db, "revision")?, read_meta(mut db, "config")?) }
+}
+
+/// Checks a configuration and puts it into use, unless someone changed it since `revision`.
+pub fn Gateway.save_config(gw: Gateway, revision: str, text: str) needs { std.sys.Fs } fails { ConfigError, bsqlite.Error } {
+    let _ = Config.parse(text, gw.options.env)?
+    let written: bool = gw.db.with { mut db => write_config(mut db, text, .Some(revision.clone()))? }
+    if !written { fail ConfigError { message: "Someone changed the settings in the meantime. Load the page again and repeat your change." } }
+    gw.reload()?
+}
+
+pub fn Gateway.config(gw: Gateway) -> Config { gw.snapshot.with { mut s => s.config.clone() } }
+
+/// The names of routes and models that the configuration defines.
+pub fn Gateway.configured_names(gw: Gateway) -> Vec<str> {
+    let c = gw.config()
+    let out = [r.name.clone() for r in c.routes]
+    for m in c.models { out.push(m.name.clone()) }
+    out
+}
+
+/// Names to suggest while someone types a model.
+pub fn Gateway.suggested_names(gw: Gateway) -> Vec<str> {
+    let names = gw.model_names()
+    names.truncate(600)
+    names
+}
+
+priv fn yes(on: bool) -> Option<str> { if on { .Some("true") } else { .None } }
+
+priv fn text_or_none(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(quoted(s)) } }
+
+priv fn remove_entry(gw: Gateway, section: str, form: Form) -> Answer needs { std.sys.Fs } fails { ConfigError, bsqlite.Error } {
+    let name = form.text("name")
+    let (revision, text) = gw.config_text()?
+    let changed = if section == "routes" { set_route(text, name, .None)? } else { set_list_entry(text, section, name, .None)? }
+    gw.save_config(revision, pretty(changed))?
+    .Go { to: link("/$section", [("done", "removed")]) }
+}
+
+priv fn form_buttons(back: str) -> html.Html {
+    html"<div class='actions'><button class='strong'>Save</button><a class='button' href='${link(back, [])}'>Cancel</a></div>"
+}
+
+priv fn row_buttons(section: str, name: str, edit_label: str, removable: bool, question: str) -> html.Html {
+    let remove = if removable { careful_button("Remove", question, link("$section/remove", []), hidden("name", name)) } else { html.Html.empty() }
+    html"<a class='button' href='${link("$section/edit", [("name", name.clone())])}'>$edit_label</a>$remove"
+}
+
+priv fn form_status(wrong: str) -> u16 { if wrong.is_empty() { 200 } else { 400 } }
+
+/// A field for a name, which other entries refer to and so stays once it is given.
+priv fn name_field(name: str, fresh: bool, hint: str) -> html.Html {
+    let more = html.Attrs.new().flag("required").set("maxlength", "100").set("pattern", "[A-Za-z0-9._:\\-]+").flag("readonly", !fresh)
+    html"${hidden("fresh", if fresh { "1" } else { "" })}${field("Name", "name", name, .Text, hint, more)}"
+}
+
+/// Refuses a new entry whose name is taken, which would silently replace the old one.
+priv fn check_fresh(form: Form, taken: bool) fails { BadRequest } {
+    if form.is_on("fresh") && taken { fail BadRequest { message: "There already is one called ${quoted(form.text("name"))}." } }
+}
+
+// Providers
+
+priv fn kind_name(k: Kind) -> str { match k { .OpenAi => "OpenAI-compatible", .Anthropic => "Anthropic", .Gemini => "Gemini" } }
+
+/// Environment variables a provider's entry names, one per line, each with its weight if it has one.
+priv fn key_lines(entry: str, name: str) -> str fails { ConfigError } {
+    let raw = if entry.is_empty() { "" } else { get_field(entry, "keys")? }
+    if raw.is_empty() {
+        for b in builtins() { if b.name == name { return b.variable.clone() } }
+        return ""
+    }
+    let doc = std.json.Doc.parse(raw) ?? return ""
+    let list = doc.root()
+    let out: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(k) {
+        let source = k.as_str() ?? json_text(k, "ref")
+        let weight = json_u64(k, "weight") ?? 1
+        let variable = if source.starts_with("env:") { source[4..source.len()].clone() } else { source }
+        out.push(if weight == 1 { variable } else { "$variable $weight" })
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn providers_page(gw: Gateway, r: Request, result: html.Html) -> Answer needs { std.sys.Fs } fails { ConfigError, bsqlite.Error } {
+    let (_, text) = gw.config_text()?
+    let c = gw.config()
+    let rows = html.Html.empty()
+    for i in 0..c.providers.len() {
+        let name = c.providers[i].name.clone()
+        let entry = list_entry(text, "providers", name)?
+        let listed = !entry.is_empty()
+        let variables: Vec<html.Html> = []
+        for line in key_lines(entry, name)?.lines() {
+            let variable = line[0..line.find(" ") ?? line.len()].clone()
+            variables.push(if env_value(gw.options.env, variable).is_empty() { html"<div><code>$variable</code><small>not set</small></div>" } else { html"<div><code>$variable</code></div>" })
+        }
+        let shown_keys = if variables.is_empty() { html"<span class='dim'>needs none</span>" } else { html.Html.concat(variables) }
+        let ready = c.providers[i].problem.is_empty()
+        let state = if ready { pill("good", "ready") } else if listed { pill("bad", "no key") } else { pill("", "not set up") }
+        let check = if ready { html"<form method='post' action='/backstage/providers/check'>${hidden("name", name)}<button class='button'>Check</button></form>" } else { html.Html.empty() }
+        let question = "$name goes away, unless it is one of the built-in providers. Those return to their defaults."
+        rows = html.Html.concat([rows, html"<tr><td>$name${if listed { html.Html.empty() } else { html"<small>built in</small>" }}</td><td>$state</td><td>${kind_name(c.providers[i].kind)}</td><td class='wrap mono'>${c.providers[i].base_url}</td><td>$shown_keys</td><td><div class='row-actions'>$check${row_buttons("/providers", name, "Edit", listed, question)}</div></td></tr>"])
+    }
+    let list = if c.providers.is_empty() { empty_card("No providers", "The built-in ones are turned off in the settings.", html.Html.empty()) } else {
+        table("Providers", [("Name", ""), ("State", ""), ("API", ""), ("Address", ""), ("Keys", ""), ("", "")], rows)
+    }
+    shown("Providers", "/providers", html"""
+        ${heading("Providers", "Where requests go. Provider keys stay in environment variables; the gateway keeps only the variables' names.", button_link("Add a provider", link("/providers/edit", [])))}
+        ${done_notice(query_value(r.query, "done"))}$result$list
+        """)
+}
+
+priv struct ProviderForm { name: str = "", kind: str = "openai_compatible", base_url: str = "", keys: str = "", allow_private: bool = false, fresh: bool = true }
+
+priv fn edit_provider_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+    let name = query_value(r.query, "name")
+    if name.is_empty() { return provider_form_page(ProviderForm {}, "") }
+    let (_, text) = gw.config_text()?
+    let c = gw.config()
+    let i = c.provider_index(name) ?? fail BadRequest { message: "There is no provider called ${quoted(name)}." }
+    provider_form_page(ProviderForm {
+        name: name.clone(), kind: c.providers[i].kind.text(), base_url: c.providers[i].base_url.clone(), keys: key_lines(list_entry(text, "providers", name)?, name)?,
+        allow_private: c.providers[i].allow_private, fresh: false,
+    }, "")
+}
+
+priv fn provider_form_page(p: ProviderForm, wrong: str) -> Answer {
+    let title = if p.fresh { "Add a provider" } else { "Edit ${p.name}" }
+    let main = html"""
+        ${heading(title, "Anything that speaks OpenAI's, Anthropic's or Gemini's API.", html.Html.empty())}${notice("bad", wrong)}
+        <form class="card" method="post" action="/backstage/providers/save">
+        ${name_field(p.name, p.fresh, "The first part of model names, as in groq/llama-3.3-70b.")}
+        <label class="field"><span>API</span>${select("kind", "API", [("openai_compatible", "OpenAI-compatible"), ("anthropic", "Anthropic"), ("gemini", "Gemini")], p.kind)}</label>
+        ${field("Address", "base_url", p.base_url, .Url, "Such as https://api.groq.com/openai/v1.", html.Attrs.new().flag("required"))}
+        ${area_field("Environment variables with its keys", "keys", p.keys, 2, "One per line, such as GROQ_API_KEY. A number after the name gives it more requests than the others: GROQ_API_KEY_2 3. A new variable needs a restart. Empty for a server that takes no key.")}
+        ${checkbox("Allow a private address", "allow_private", p.allow_private, "For a server on this machine or your network, and for plain http://.")}
+        ${form_buttons("/providers")}</form>
+        """
+    .Page { status: form_status(wrong), title, here: "/providers", main }
+}
+
+priv fn save_provider(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (revision, text) = gw.config_text()?
+    let name = form.text("name")
+    let fresh = form.is_on("fresh")
+    try {
+        check_fresh(form, gw.config().provider_index(name).is_some())?
+        let entry = set_field(list_entry(text, "providers", name)?, "name", .Some(quoted(name)))?
+        entry = set_field(entry, "kind", .Some(quoted(form.text("kind"))))?
+        entry = set_field(entry, "base_url", text_or_none(form.text("base_url")))?
+        let keys: Vec<str> = []
+        for line in names_in(form.text("keys")) {
+            let (variable, weight) = weighted(line)?
+            let source = quoted("env:${if variable.starts_with("env:") { variable[4..variable.len()].clone() } else { variable.clone() }}")
+            for i in 0..variable.len() {
+                let c = variable.byte(i)
+                // Provider keys have dashes and small letters. Pasted here, one would end up in the database.
+                if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (c >= 'a' && c <= 'z' && !variable.contains("-") && variable.len() < 40)) {
+                    fail BadRequest { message: "Write the name of an environment variable, such as GROQ_API_KEY, and not the key itself." }
+                }
+            }
+            keys.push(if weight == 1 { source } else { "{\"ref\":$source,\"weight\":$weight}" })
+        }
+        entry = set_field(entry, "keys", if keys.is_empty() { .None } else { .Some("[${std.text.join(keys, ",")}]") })?
+        entry = set_field(entry, "allow_private", yes(form.is_on("allow_private")))?
+        gw.save_config(revision, pretty(set_list_entry(text, "providers", name, .Some(entry))?))?
+    } catch {
+        ConfigError { message } | BadRequest { message } => return provider_form_page(ProviderForm {
+            name, kind: form.text("kind"), base_url: form.text("base_url"), keys: form.text("keys"), allow_private: form.is_on("allow_private"), fresh,
+        }, message),
+        e => fail e,
+    }
+    .Go { to: link("/providers", [("done", "saved")]) }
+}
+
+/// Asks a provider for its list of models with each of its keys. That costs nothing.
+priv fn check_provider(gw: Gateway, r: Request, form: Form) -> Answer needs { Io, std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+    let c = gw.config()
+    let name = form.text("name")
+    let i = c.provider_index(name) ?? fail BadRequest { message: "There is no provider called ${quoted(name)}." }
+    let results = html.Html.empty()
+    for d in c.pass_route(i, "").targets {
+        let (good, text) = check_deployment(d)
+        results = html.Html.concat([results, notice(if good { "good" } else { "bad" }, "${d.key_id}: $text")])
+    }
+    providers_page(gw, r, results)?
+}
+
+priv fn check_deployment(d: Deployment) -> (bool, str) needs { Io } {
+    let quick = d.clone()
+    quick.timeouts = Timeouts { connect_ms: 5000, headers_ms: 10_000, idle_ms: 10_000, total_ms: 15_000 }
+    let url = match d.target.kind { .OpenAi => "${d.target.base_url}/models", .Anthropic => "${d.target.base_url}/v1/models?limit=1", .Gemini => "${d.target.base_url}/v1beta/models?pageSize=1" }
+    let s = open(quick, .Get, url, [], []) catch { Failure { message, .. } => return (false, message) }
+    defer http.HttpStream.close(move s)
+    let status = s.status()
+    if s.is_ok() { return (true, "it answers and accepts this key") }
+    if status == 401 || status == 403 { return (false, "it refuses this key (status $status)") }
+    if status == 404 { return (true, "it answers, but has no list of models, so the key could not be checked") }
+    (false, "it answers with status $status")
+}
+
+// Models
+
+priv fn price_text(p: Option<Price>) -> str {
+    match p { .Some(x) => "$$${x.input} in, $$${x.output} out", .None => "" }
+}
+
+priv fn models_page(gw: Gateway, r: Request) -> Answer {
+    let c = gw.config()
+    let rows = html.each(c.models) { m =>
+        let (price, source) = gw.price_of(m.provider, m.upstream, m.price)
+        let from = match source { "config" => "your price", "catalog" => "list price", _ => "budgets do not limit it" }
+        let able: Vec<str> = []
+        for a in [("tools", m.tools), ("images", m.vision), ("reasoning", m.reasoning), ("embeddings", m.embedding)] { if a.1 { able.push(a.0.clone()) } }
+        html"<tr><td>${m.name}</td><td class='dim'>${m.provider}</td><td>${m.upstream}</td><td>${if price.is_none() { "unknown" } else { price_text(price) }}<small>$from</small></td><td class='dim'>${std.text.join(able, ", ")}</td><td><div class='row-actions'>${row_buttons("/models", m.name, "Edit", true, "Apps that ask for ${m.name} get an error from then on.")}</div></td></tr>"
+    }
+    let add = button_link("Add a model", link("/models/edit", []))
+    let list = if c.models.is_empty() { empty_card("No models of your own", "Every model already works as provider/model. Add one to give it a short name, a price or limits.", html.Html.empty()) } else {
+        table("Models", [("Name", ""), ("Provider", ""), ("Provider's model", ""), ("Price per million tokens", ""), ("Can use", ""), ("", "")], rows)
+    }
+    let known = gw.model_names()
+    let some = [n.clone() for n in known if n.contains("/")]
+    let catalog = if some.is_empty() { html.Html.empty() } else {
+        let lines = html.each(some) { n =>
+            let slash = n.find("/") ?? 0
+            let (price, _) = gw.price_of(n[0..slash], n[slash + 1..n.len()], .None)
+            html"<tr><td>$n</td><td>${price_text(price)}</td></tr>"
+        }
+        html"<details class='fold'><summary>${count_text(some.len())} models with a list price at your providers</summary>${table("Listed models", [("Name", ""), ("Price per million tokens", "")], lines)}</details>"
+    }
+    shown("Models", "/models", html"""
+        ${heading("Models", "Short names for a provider's models, with a price and what they can do.", add)}${done_notice(query_value(r.query, "done"))}$list$catalog
+        """)
+}
+
+priv struct ModelForm {
+    name: str = "", provider: str = "", upstream: str = "", input: str = "", output: str = "", cached: str = "", cache_write: str = "", max_tokens: str = "",
+    tools: bool = true, vision: bool = true, reasoning: bool = true, embedding: bool = false, fresh: bool = true,
+}
+
+priv fn edit_model_page(gw: Gateway, r: Request) -> Answer fails { BadRequest } {
+    let name = query_value(r.query, "name")
+    if name.is_empty() { return model_form_page(gw, ModelForm {}, "") }
+    let c = gw.config()
+    let i = c.model_index(name) ?? fail BadRequest { message: "There is no model called ${quoted(name)}." }
+    let m = c.models[i].clone()
+    let f = ModelForm {
+        name, provider: m.provider.clone(), upstream: m.upstream.clone(), max_tokens: number_text(m.default_max_tokens),
+        tools: m.tools, vision: m.vision, reasoning: m.reasoning, embedding: m.embedding, fresh: false,
+    }
+    if m.price is .Some(p) {
+        f.input = "${p.input}"
+        f.output = "${p.output}"
+        // These two follow the input price when they are not given.
+        if p.cached != p.input { f.cached = "${p.cached}" }
+        if p.cache_write != p.input { f.cache_write = "${p.cache_write}" }
+    }
+    model_form_page(gw, f, "")
+}
+
+priv fn model_form_page(gw: Gateway, m: ModelForm, wrong: str) -> Answer {
+    let title = if m.fresh { "Add a model" } else { "Edit ${m.name}" }
+    let money = html.Attrs.new().set("min", "0").set("step", "any")
+    let providers = [(p.name.clone(), p.name.clone()) for p in gw.config().providers]
+    let main = html"""
+        ${heading(title, "Apps ask for the name. The provider gets its own.", html.Html.empty())}${notice("bad", wrong)}
+        <form class="card" method="post" action="/backstage/models/save">${name_field(m.name, m.fresh, "What apps ask for, such as small.")}
+        <div class="fields"><label class="field"><span>Provider</span>${select("provider", "Provider", providers, m.provider)}</label>
+        ${field("Provider's name for it", "upstream", m.upstream, .Text, "Such as gpt-4o-mini. The same name when empty.", html.Attrs.new())}</div>
+        <fieldset><legend>Price in dollars per million tokens</legend><small>Leave empty to use the list price, if there is one.</small><div class="fields">
+        ${field("Input", "input", m.input, .Number, "", money)}${field("Output", "output", m.output, .Number, "", money)}${field("Cached input", "cached", m.cached, .Number, "", money)}${field("Writing to the cache", "cache_write", m.cache_write, .Number, "", money)}</div></fieldset>
+        <fieldset><legend>It can use</legend><div class="checks">${checkbox("Tools", "tools", m.tools, "")}${checkbox("Images", "vision", m.vision, "")}${checkbox("Reasoning settings", "reasoning", m.reasoning, "")}${checkbox("Embeddings", "embedding", m.embedding, "")}</div></fieldset>
+        ${field("Longest answer when an app names none, in tokens", "max_tokens", m.max_tokens, .Number, "", html.Attrs.new().set("min", "0").set("step", "1"))}
+        ${form_buttons("/models")}</form>
+        """
+    .Page { status: form_status(wrong), title, here: "/models", main }
+}
+
+priv fn save_model(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (revision, text) = gw.config_text()?
+    let name = form.text("name")
+    try {
+        check_fresh(form, gw.config().model_index(name).is_some())?
+        let entry = set_field(list_entry(text, "models", name)?, "name", .Some(quoted(name)))?
+        entry = set_field(entry, "provider", .Some(quoted(form.text("provider"))))?
+        entry = set_field(entry, "upstream_model", text_or_none(form.text("upstream")))?
+        let price = "{}"
+        for p in [("input", "input_per_mtok"), ("output", "output_per_mtok"), ("cached", "cached_input_per_mtok"), ("cache_write", "cache_write_per_mtok")] {
+            if form.is_on(p.0) { price = set_field(price, p.1, .Some("${form.dollars(p.0, "The price")?}"))? }
+        }
+        entry = set_field(entry, "price", if price == "{}" { .None } else { .Some(price) })?
+        let caps = "{}"
+        for a in [("tools", true), ("vision", true), ("reasoning", true), ("embedding", false)] { if form.is_on(a.0) != a.1 { caps = set_field(caps, a.0, .Some("${form.is_on(a.0)}"))? } }
+        entry = set_field(entry, "caps", if caps == "{}" { .None } else { .Some(caps) })?
+        let longest = form.number("max_tokens", "The longest answer", 10_000_000)?
+        entry = set_field(entry, "default_max_tokens", if longest == 0 { .None } else { .Some("$longest") })?
+        gw.save_config(revision, pretty(set_list_entry(text, "models", name, .Some(entry))?))?
+    } catch {
+        ConfigError { message } | BadRequest { message } => return model_form_page(gw, ModelForm {
+            name, provider: form.text("provider"), upstream: form.text("upstream"), input: form.text("input"), output: form.text("output"), cached: form.text("cached"),
+            cache_write: form.text("cache_write"), max_tokens: form.text("max_tokens"), tools: form.is_on("tools"), vision: form.is_on("vision"),
+            reasoning: form.is_on("reasoning"), embedding: form.is_on("embedding"), fresh: form.is_on("fresh"),
+        }, message),
+        e => fail e,
+    }
+    .Go { to: link("/models", [("done", "saved")]) }
+}
+
+// Routes
+
+priv fn set_route(text: str, name: str, route: Option<str>) -> str fails { ConfigError } {
+    let routes = get_field(text, "routes")?
+    set_field(text, "routes", .Some(set_field(routes, name, route)?))?
+}
+
+/// The failures a route may answer with its fallbacks, in words.
+priv fn fallback_reasons() -> Vec<(Class, str)> {
+    [
+        (.RateLimited, "Rate limit reached"), (.Unavailable, "Provider down or overloaded"), (.Timeout, "No answer in time"),
+        (.Connect, "No connection"), (.UpstreamAuth, "Provider key refused"), (.ContextLength, "Prompt too long for the model"),
+    ]
+}
+
+priv fn target_lines(route: RouteConfig, separator: str) -> str {
+    std.text.join([if t.weight == 1 { t.model.clone() } else { "${t.model} ${t.weight}" } for t in route.targets], separator)
+}
+
+priv fn routes_page(gw: Gateway, r: Request) -> Answer {
+    let c = gw.config()
+    let rows = html.each(c.routes) { route =>
+        let total: u64 = 0
+        for t in route.targets { total += t.weight }
+        let targets = html.each(route.targets) { t => html"<div>${t.model} <span class='dim'>${if route.targets.len() > 1 { "${(t.weight * 100 + total / 2) / total}%" } else { "" }}</span></div>" }
+        let fallbacks = html.each(route.fallback) { name => html"<div>$name</div>" }
+        html"<tr><td>${route.name}</td><td>$targets</td><td>${if route.fallback.is_empty() { html"<span class='dim'>none</span>" } else { fallbacks }}</td><td class='n'>${route.max_attempts}</td><td><div class='row-actions'>${row_buttons("/routes", route.name, "Edit", true, "Apps that ask for ${route.name} get an error from then on.")}</div></td></tr>"
+    }
+    let list = if c.routes.is_empty() { empty_card("No routes yet", "A route is one name with several models behind it. It shares requests between them, and moves on when one fails.", html.Html.empty()) } else {
+        table("Routes", [("Name", ""), ("Models and their share", ""), ("When those fail", ""), ("Tries", "n"), ("", "")], rows)
+    }
+    shown("Routes", "/routes", html"""
+        ${heading("Routes", "One name for several models, with fallbacks for when they fail.", button_link("Add a route", link("/routes/edit", [])))}${done_notice(query_value(r.query, "done"))}$list
+        """)
+}
+
+priv struct RouteForm { name: str = "", targets: str = "", fallback: str = "", reasons: Vec<Class> = [Class.RateLimited, Class.Unavailable], attempts: str = "3", fresh: bool = true }
+
+priv fn edit_route_page(gw: Gateway, r: Request) -> Answer fails { BadRequest } {
+    let name = query_value(r.query, "name")
+    if name.is_empty() { return route_form_page(gw, RouteForm {}, "") }
+    let c = gw.config()
+    let i = c.route_index(name) ?? fail BadRequest { message: "There is no route called ${quoted(name)}." }
+    route_form_page(gw, RouteForm {
+        name, targets: target_lines(c.routes[i], "\n"), fallback: std.text.join(c.routes[i].fallback, "\n"), reasons: c.routes[i].fallback_on.clone(),
+        attempts: "${c.routes[i].max_attempts}", fresh: false,
+    }, "")
+}
+
+priv fn route_form_page(gw: Gateway, f: RouteForm, wrong: str) -> Answer {
+    let title = if f.fresh { "Add a route" } else { "Edit ${f.name}" }
+    let reasons = html.each(fallback_reasons()) { x => checkbox(x.1, "on_${x.0.text()}", f.reasons.contains(x.0), "") }
+    let names = std.text.join([n.clone() for n in gw.configured_names() if n != f.name], ", ")
+    let main = html"""
+        ${heading(title, "Apps ask for the route's name as if it were a model.", html.Html.empty())}${notice("bad", wrong)}
+        <form class="card" method="post" action="/backstage/routes/save">${name_field(f.name, f.fresh, "What apps ask for, such as fast.")}
+        ${area_field("Models", "targets", f.targets, 3, "One per line, with a weight if they should not share equally: openai/gpt-4o-mini 3")}
+        ${area_field("Fallbacks", "fallback", f.fallback, 3, "Models or routes to try next, in this order, one per line.")}
+        <fieldset><legend>Use the fallbacks after</legend><div class="checks">$reasons</div></fieldset>
+        ${field("Tries before that", "attempts", f.attempts, .Number, "Each goes to another model or key of the route, if it has one.", html.Attrs.new().set("min", "1").set("max", "10"))}
+        ${form_buttons("/routes")}</form><p>${if names.is_empty() { "Use provider/model for any model." } else { "Your own names: $names. Any other model is provider/model." }}</p>
+        """
+    .Page { status: form_status(wrong), title, here: "/routes", main }
+}
+
+priv fn save_route(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (revision, text) = gw.config_text()?
+    let name = form.text("name")
+    let reasons: Vec<Class> = []
+    for x in fallback_reasons() { if form.is_on("on_${x.0.text()}") { reasons.push(x.0) } }
+    try {
+        check_fresh(form, gw.config().route_index(name).is_some())?
+        let entry = get_field(get_field(text, "routes")?, name)?
+        let targets: Vec<str> = []
+        for line in names_in(form.text("targets")) {
+            let (model, weight) = weighted(line)?
+            targets.push(if weight == 1 { "{\"model\":${quoted(model)}}" } else { "{\"model\":${quoted(model)},\"weight\":$weight}" })
+        }
+        if targets.is_empty() { fail BadRequest { message: "Name at least one model." } }
+        entry = set_field(entry, "deployments", .Some("[${std.text.join(targets, ",")}]"))?
+        let fallback = names_in(form.text("fallback"))
+        entry = set_field(entry, "fallback", if fallback.is_empty() { .None } else { .Some(string_list(fallback)) })?
+        entry = set_field(entry, "fallback_on", .Some(string_list([x.text() for x in reasons])))?
+        let attempts = std.num.max(form.number("attempts", "The number of tries", 10)?, 1)
+        entry = set_field(entry, "retry", .Some(set_field(get_field(entry, "retry")?, "max_attempts", .Some("$attempts"))?))?
+        gw.save_config(revision, pretty(set_route(text, name, .Some(entry))?))?
+    } catch {
+        ConfigError { message } | BadRequest { message } => return route_form_page(gw, RouteForm {
+            name, targets: form.text("targets"), fallback: form.text("fallback"), reasons, attempts: form.text("attempts"), fresh: form.is_on("fresh"),
+        }, message),
+        e => fail e,
+    }
+    .Go { to: link("/routes", [("done", "saved")]) }
+}
+
+// Settings
+
+priv fn settings_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (revision, text) = gw.config_text()?
+    settings_form(gw, revision, if text.trim().is_empty() { "{}" } else { text }, done_notice(query_value(r.query, "done")), 200)
+}
+
+priv fn settings_form(gw: Gateway, revision: str, text: str, message: html.Html, status: u16) -> Answer {
+    let c = gw.config()
+    let leave = if gw.options.admin_token.is_empty() { html.Html.empty() } else { html"<form method='post' action='/backstage/logout'><button>Sign out</button></form>" }
+    let main = html"""
+        ${heading("Settings", "What holds for the whole gateway.", leave)}$message
+        <form class="card" method="post" action="/backstage/settings/limits"><h2>Limits for new keys</h2><p>A key can have its own instead. Leave a limit empty for none.</p><div class="fields">
+        ${number_field("Requests per minute", "rpm", c.key_limits.rpm, "")}${number_field("Tokens per minute", "tpm", c.key_limits.tpm, "")}${number_field("Requests at the same time", "concurrency", c.key_limits.concurrency, "")}</div>
+        ${field("Days to keep the request log", "days", "${c.retention_days}", .Number, "0 keeps it for good. Spend is kept either way.", html.Attrs.new().set("min", "0").set("max", "3650"))}
+        <button class="strong">Save limits</button></form>
+        <section class="block"><h2>The whole configuration</h2><p>JSON, as the command <code>config export</code> prints it. It holds timeouts and other settings that have no form.</p>
+        <form class="card" method="post" action="/backstage/settings/text">${hidden("revision", revision)}
+        <label class="field"><span>Configuration</span><textarea name="config" rows="22" spellcheck="false">$text</textarea></label><button class="strong">Save configuration</button></form></section>
+        """
+    .Page { status, title: "Settings", here: "/settings", main }
+}
+
+priv fn save_limits(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { ConfigError, BadRequest, bsqlite.Error } {
+    let (revision, text) = gw.config_text()?
+    let defaults = get_field(text, "defaults")?
+    let limits = get_field(defaults, "key_limits")?
+    for l in [("rpm", "Requests per minute", 1_000_000_000u64), ("tpm", "Tokens per minute", 1_000_000_000u64), ("concurrency", "Requests at the same time", 1_000_000u64)] {
+        let n = form.number(l.0, l.1, l.2)?
+        limits = set_field(limits, l.0, if n == 0 { .None } else { .Some("$n") })?
+    }
+    // 0 keeps the log for good, so an empty field must not count as 0: it goes back to the default.
+    let days = form.number("days", "The days to keep the log", 3650)?
+    let days_empty = !form.is_on("days")
+    defaults = set_field(defaults, "key_limits", if limits == "{}" { .None } else { .Some(limits) })?
+    defaults = set_field(defaults, "request_retention_days", if days_empty { .None } else { .Some("$days") })?
+    gw.save_config(revision, pretty(set_field(text, "defaults", .Some(defaults))?))?
+    .Go { to: link("/settings", [("done", "saved")]) }
+}
+
+priv fn save_text(gw: Gateway, form: Form) -> Answer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let text = query_value(form.raw, "config").replace("\r\n", "\n")
+    let revision = form.text("revision")
+    try { gw.save_config(revision, text)? } catch {
+        ConfigError { message } => return settings_form(gw, revision, text, notice("bad", message), 400),
+        e => fail e,
+    }
+    .Go { to: link("/settings", [("done", "saved")]) }
+}

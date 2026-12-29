@@ -15,6 +15,7 @@ Each file here records one decision: what the problem was, what was chosen, what
 | [0009](0009-where-prices-come-from.md) | Price from the provider, then the configuration, then models.dev | Accepted |
 | [0010](0010-never-store-prompts-or-answers.md) | Never store prompts or answers | Accepted |
 | [0011](0011-admin-page-on-the-same-port.md) | The admin page shares the port and has one token | Accepted |
+| [0012](0012-a-panel-written-on-the-server.md) | The admin panel is written on the server, in Blood | Accepted |
 
 0002 to 0011 were written on 2026-12-29 from the finished code. Their alternatives are the realistic other options, not notes from the time.
 

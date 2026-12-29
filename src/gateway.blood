@@ -29,6 +29,8 @@ pub struct Gateway {
     pub rows: std.sync.Channel<RequestRow>,
     /// Accepted connections waiting for a worker.
     pub conns: std.sync.Channel<std.os.Fd>,
+    /// Browsers signed in to the panel.
+    pub sessions: std.sync.Mutex<Vec<Session>>,
     /// 0 while serving. Then the time at which running streams are cut, on the monotonic clock.
     pub stop_at: std.sync.Atomic<u64>,
 }
@@ -43,13 +45,15 @@ pub fn Gateway.new(move options: Options, move snapshot: Snapshot, move live: Li
         db: std.sync.Mutex.new(move db),
         rows: std.sync.Channel.new(LOG_QUEUE),
         conns: std.sync.Channel.new(options.workers),
+        sessions: std.sync.Mutex.new([]),
         stop_at: std.sync.Atomic.new(0),
         options,
     }
 }
 
 pub fn Gateway.close(move gw: Gateway) needs { std.sys.Net, std.sys.Fs } {
-    let Gateway { snapshot, live, prices, db, rows, conns, .. } = move gw
+    let Gateway { snapshot, live, prices, db, rows, conns, sessions, .. } = move gw
+    let _ = std.sync.Mutex.into_inner(move sessions)
     let _ = std.sync.Mutex.into_inner(move snapshot)
     let _ = std.sync.Mutex.into_inner(move live)
     let _ = std.sync.Mutex.into_inner(move prices)

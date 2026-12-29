@@ -1,0 +1,250 @@
+/// What the panel's pages are made of.
+///
+/// Pages are written with `html"..."`, which escapes every value it is given. Nothing from a
+/// request, a provider or the configuration can become markup.
+namespace blood_gateway
+
+/// What a page's address starts with.
+pub const PANEL: str = "/backstage"
+
+/// The sections of the panel: what follows `PANEL` in the address, and a name.
+pub fn sections() -> Vec<(str, str)> {
+    [
+        ("/", "Overview"), ("/requests", "Requests"), ("/providers", "Providers"), ("/models", "Models"), ("/routes", "Routes"),
+        ("/keys", "Keys"), ("/connect", "Connect"), ("/status", "Status"), ("/settings", "Settings"),
+    ]
+}
+
+priv fn page_top(here: str) -> html.Html {
+    let menu = if here.is_empty() { html.Html.empty() } else {
+        let links = html.each(sections()) { s => html"<a href='${link(s.0, [])}' ${html.attr_if("aria-current", "page", s.0 == here)}>${s.1}</a>" }
+        html"<nav aria-label='Sections'>$links</nav>"
+    }
+    html"<header><a class='brand' href='/backstage/'><img src='/backstage/logo.svg' alt='' width='26' height='26'><span>Blood gateway</span></a>$menu</header>"
+}
+
+/// The whole document. `here` is the section it belongs to, `""` for a page without the menu,
+/// or [[LOGIN]] for the login page, which stands alone.
+pub fn document(title: str, here: str, main: html.Html) -> str {
+    let top = if here == LOGIN { html.Html.empty() } else { page_top(here) }
+    let page = html"""
+        <!DOCTYPE html>
+        <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>$title · Blood gateway</title>
+        <link rel="icon" type="image/svg+xml" href="/backstage/logo.svg"><link rel="stylesheet" href="/backstage/panel.css">
+        <script src="/backstage/panel.js" defer></script></head>
+        <body>$top<main>$main</main></body></html>
+        """
+    html.Html.into_str(move page)
+}
+
+/// An address inside the panel. Empty values are left out of the query.
+pub fn link(path: str, query: [(str, str)]) -> html.Url {
+    let base = html.Url.parse_local("$PANEL$path") ?? html.Url.invalid()
+    let kept: Vec<(str, str)> = []
+    for q in query { if !q.1.is_empty() { kept.push(q.clone()) } }
+    html.Url.with_query(move base, kept)
+}
+
+pub fn heading(title: str, about: str, actions: html.Html) -> html.Html {
+    html"<div class='heading'><div><h1>$title</h1><p>$about</p></div><div class='actions'>$actions</div></div>"
+}
+
+pub fn button_link(label: str, to: html.Url) -> html.Html { html"<a class='button strong' href='$to'>$label</a>" }
+
+pub fn notice(kind: str, text: str) -> html.Html {
+    if text.is_empty() { return html.Html.empty() }
+    html"<p class='notice $kind' role='${if kind == "bad" { "alert" } else { "status" }}'>$text</p>"
+}
+
+/// What a finished action says on the page that follows it. The address holds only the word.
+pub fn done_notice(word: str) -> html.Html {
+    notice("good", match word {
+        "saved" => "Saved and in use.",
+        "removed" => "Removed.",
+        "revoked" => "Key revoked. It stopped working at once.",
+        _ => "",
+    })
+}
+
+/// A table. `columns` holds each heading and its class: `n` for numbers, `""` for text.
+pub fn table(caption: str, columns: [(str, str)], rows: html.Html) -> html.Html {
+    let head = html.each(columns) { c => html"<th scope='col' class='${c.1}'>${c.0}</th>" }
+    html"<div class='card scroll'><table><caption>$caption</caption><thead><tr>$head</tr></thead><tbody>$rows</tbody></table></div>"
+}
+
+pub fn empty_card(title: str, text: str, action: html.Html) -> html.Html {
+    html"<div class='card empty'><h2>$title</h2><p>$text</p>$action</div>"
+}
+
+/// A choice between views, as links.
+pub fn choices(label: str, items: [(str, html.Url, bool)]) -> html.Html {
+    let links = html.each(items) { i => html"<a href='${i.1}' ${html.attr_if("aria-current", "true", i.2)}>${i.0}</a>" }
+    html"<div class='choices' role='group' aria-label='$label'>$links</div>"
+}
+
+pub fn select(name: str, label: str, options: [(str, str)], chosen: str) -> html.Html {
+    html.build { b =>
+        b.element_with("select", { t => t.attr("name", name); t.attr("aria-label", label) }) { s =>
+            for o in options {
+                s.element_with("option", { t => t.attr("value", o.0); t.flag("selected", o.0 == chosen) }) { x => x.text(o.1) }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub enum InputKind { Text, Number, Url, Date }
+
+/// A labelled input.
+pub fn field(label: str, name: str, value: str, kind: InputKind, hint: str, more: html.Attrs) -> html.Html {
+    let type_name = match kind { .Text => "text", .Number => "number", .Url => "url", .Date => "date" }
+    html"<label class='field'><span>$label</span><input name='$name' value='$value' type='$type_name' $more>${hint_text(hint)}</label>"
+}
+
+pub fn number_field(label: str, name: str, value: u64, hint: str) -> html.Html {
+    field(label, name, if value == 0 { "" } else { "$value" }, .Number, hint, html.Attrs.new().set("min", "0").set("step", "1"))
+}
+
+pub fn area_field(label: str, name: str, value: str, rows: u64, hint: str) -> html.Html {
+    html"<label class='field'><span>$label</span><textarea name='$name' rows='$rows' spellcheck='false'>$value</textarea>${hint_text(hint)}</label>"
+}
+
+pub fn hint_text(hint: str) -> html.Html { if hint.is_empty() { html.Html.empty() } else { html"<small>$hint</small>" } }
+
+pub fn checkbox(label: str, name: str, on: bool, hint: str) -> html.Html {
+    html"<label class='check'><input type='checkbox' name='$name' value='1' ${html.flag("checked", on)}><span>$label${hint_text(hint)}</span></label>"
+}
+
+pub fn hidden(name: str, value: str) -> html.Html { html"<input type='hidden' name='$name' value='$value'>" }
+
+/// Names to choose from while typing in a field with `list="$id"`.
+pub fn suggestions(id: str, names: Vec<str>) -> html.Html {
+    let options = html.each(names) { n => html"<option value='$n'></option>" }
+    html"<datalist id='$id'>$options</datalist>"
+}
+
+/// A button for something that cannot be undone: it opens a question first.
+pub fn careful_button(label: str, question: str, to: html.Url, fields: html.Html) -> html.Html {
+    html"<details class='careful'><summary>$label</summary><form method='post' action='$to'>$fields<p>$question</p><button class='danger'>Yes, ${ascii_lower(label)}</button></form></details>"
+}
+
+/// Text to copy, with a button that the script turns on.
+pub fn snippet(id: str, label: str, text: str) -> html.Html {
+    html"<div class='snippet'><div><span>$label</span><button type='button' data-copy='$id'>Copy</button></div><pre id='$id'>$text</pre></div>"
+}
+
+/// A state, as a sign and a word: colour alone says nothing to some readers.
+pub fn pill(kind: str, text: str) -> html.Html {
+    let sign = match kind { "good" => "✓", "bad" => "✕", "warn" => "!", _ => "·" }
+    html"<span class='pill $kind'><i aria-hidden='true'>$sign</i>$text</span>"
+}
+
+/// How much of a budget is used, as a thin bar. The numbers stand beside it.
+pub fn budget_bar(used: u64, all: u64) -> html.Html {
+    if all == 0 { return html.Html.empty() }
+    let share = std.num.min(used.to_f64() / all.to_f64() * 100.0, 100.0)
+    let kind = if share >= 100.0 { "bar full" } else if share >= 80.0 { "bar near" } else { "bar" }
+    html.build { b =>
+        b.element_with("svg", { t => t.attr("class", kind); t.attr("aria-hidden", "true") }) { s =>
+            s.void_element("rect", [("class", "track"), ("width", "100%"), ("height", "4"), ("rx", "2")])
+            if used > 0 { s.void_element("rect", [("class", "fill"), ("width", "${html.format_f64(std.num.max(share, 1.5), 2)}%"), ("height", "4"), ("rx", "2")]) }
+        }
+    }
+}
+
+// Numbers and times as text
+
+/// `1,234,567`
+pub fn count_text(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push_byte(digits.byte(i) & 127)
+    }
+    out
+}
+
+/// `9,999`, `12.9K`, `3.7M`
+pub fn compact_text(n: u64) -> str {
+    if n < 10_000 { return count_text(n) }
+    let (unit, name): (u64, str) = if n < 999_950 { (1000, "K") } else if n < 999_950_000 { (1_000_000, "M") } else { (1_000_000_000, "B") }
+    let tenths = n / (unit / 10) + if n % (unit / 10) >= unit / 20 { 1 } else { 0 }
+    if tenths % 10 == 0 { "${count_text(tenths / 10)}$name" } else { "${count_text(tenths / 10)}.${tenths % 10}$name" }
+}
+
+/// `7 ms`, `1.4 s`, `2 min 5 s`
+pub fn ms_text(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    if ms < 60_000 { return "${ms / 1000}.${ms % 1000 / 100} s" }
+    "${ms / 60_000} min ${ms % 60_000 / 1000} s"
+}
+
+/// Billionths as a decimal number with every digit that counts: `0.5`, `20`.
+pub fn decimal_text(nano: u64) -> str {
+    let part = "${1_000_000_000 + nano % 1_000_000_000}"
+    let end = part.len()
+    while end > 1 && part.byte(end - 1) == '0' { end -= 1 }
+    if end == 1 { "${nano / 1_000_000_000}" } else { "${nano / 1_000_000_000}.${part[1..end]}" }
+}
+
+/// `2026-12-29 21:46:29 UTC` from an RFC 3339 time.
+pub fn clock_text(ts: str) -> str {
+    if ts.len() < 19 || !ts.is_ascii() { return ts.clone() }
+    "${ts[0..10]} ${ts[11..19]} UTC"
+}
+
+/// How long ago `ts` was, or its date after a month.
+pub fn ago_text(ts: str, now: std.time.Timestamp) -> str {
+    let then = std.time.parse_rfc3339(ts) ?? return ts.clone()
+    let secs = std.num.max((now.ns - then.ns) / 1_000_000_000, 0)
+    if secs < 5 { return "just now" }
+    if secs < 60 { return "$secs s ago" }
+    if secs < 3600 { return "${secs / 60} min ago" }
+    if secs < 86_400 { return "${secs / 3600} h ago" }
+    if secs < 172_800 { return "1 day ago" }
+    if secs < 2_592_000 { return "${secs / 86_400} days ago" }
+    if ts.len() >= 10 && ts.is_ascii() { ts[0..10].clone() } else { ts.clone() }
+}
+
+pub fn time_tag(ts: str, now: std.time.Timestamp) -> html.Html { html"<time datetime='$ts' title='${clock_text(ts)}'>${ago_text(ts, now)}</time>" }
+
+// Forms
+
+/// The fields of a posted form.
+pub struct Form { pub raw: str = "" }
+
+pub fn Form.text(f: Form, name: str) -> str { query_value(f.raw, name).trim() }
+
+pub fn Form.is_on(f: Form, name: str) -> bool { !f.text(name).is_empty() }
+
+pub fn Form.number(f: Form, name: str, label: str, max: u64) -> u64 fails { BadRequest } {
+    let text = f.text(name)
+    if text.is_empty() { return 0 }
+    let n: u64 = std.num.parse_u64(text) ?? fail BadRequest { message: "$label must be a whole number" }
+    if n > max { fail BadRequest { message: "$label must be at most ${count_text(max)}" } }
+    n
+}
+
+pub fn Form.dollars(f: Form, name: str, label: str) -> f64 fails { BadRequest } {
+    let text = f.text(name)
+    if text.is_empty() { return 0.0 }
+    std.num.parse_f64(text) ?? fail BadRequest { message: "$label must be an amount in dollars, such as 20 or 0.50" }
+}
+
+/// The names in a text field: one per line, or with commas between them.
+pub fn names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.replace("\r", "\n").replace(",", "\n").split("\n") { if !line.trim().is_empty() { out.push(line.trim()) } }
+    out
+}
+
+/// A line such as `small 3`: a name, and a weight that is 1 when left out.
+pub fn weighted(line: str) -> (str, u64) fails { BadRequest } {
+    let parts = [p.clone() for p in line.split(" ") if !p.is_empty()]
+    if parts.len() == 1 { return (parts[0].clone(), 1) }
+    let weight: u64 = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    if weight == 0 || weight > 1000 { fail BadRequest { message: "${quoted(line)}: write a name, then a space and a weight from 1 to 1000 if it needs one" } }
+    (parts[0].clone(), weight)
+}

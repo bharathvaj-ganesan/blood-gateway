@@ -245,27 +245,30 @@ priv fn ask_count(r: Request, d: Deployment, body: Vec<u8>) -> (u16, Vec<u8>) ne
     (s.status(), out.into_vec())
 }
 
-/// Lists the names a key may use: routes, models, and the listed models of providers with a key.
-/// Each entry has the fields of both OpenAI's and Anthropic's lists.
-priv fn models(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
-    let key = try {
-        let presented = presented_key(r, false)
-        let now = std.sys.Clock.wall()
-        gw.snapshot.with { mut s => check_key(s.keys, presented, now)? }
-    } catch { Refusal { status, kind, message, .. } => return reply_json(mut conn, status, error_body(.OpenAi, status, kind, message, "")) }
+/// Every name a client can ask for: routes, models, and the listed models of providers with a key.
+pub fn Gateway.model_names(gw: Gateway) -> Vec<str> {
     let listed: Vec<str> = gw.prices.with { mut p => p.keys() }
     listed.sort()
-    let names: Vec<str> = gw.snapshot.with { mut s =>
+    gw.snapshot.with { mut s =>
         let all: Vec<str> = []
         for i in 0..s.config.routes.len() { all.push(s.config.routes[i].name.clone()) }
         for i in 0..s.config.models.len() { all.push(s.config.models[i].name.clone()) }
         for n in listed {
             if s.config.provider_index(n[0..n.find("/") ?? 0]) is .Some(i) { if s.config.providers[i].problem.is_empty() { all.push(n.clone()) } }
         }
-        let out: Vec<str> = []
-        for n in all { if key.allows(s.config.same_model(n)) { out.push(n.clone()) } }
-        out
+        all
     }
+}
+
+/// Lists the names a key may use. Each entry has the fields of both OpenAI's and Anthropic's lists.
+priv fn models(gw: Gateway, mut conn: Conn, r: Request) needs { Io } {
+    let key = try {
+        let presented = presented_key(r, false)
+        let now = std.sys.Clock.wall()
+        gw.snapshot.with { mut s => check_key(s.keys, presented, now)? }
+    } catch { Refusal { status, kind, message, .. } => return reply_json(mut conn, status, error_body(.OpenAi, status, kind, message, "")) }
+    let all = gw.model_names()
+    let names: Vec<str> = gw.snapshot.with { mut s => [n.clone() for n in all if key.allows(s.config.same_model(n))] }
     let items = ""
     for i in 0..names.len() {
         if i > 0 { items.push(",") }

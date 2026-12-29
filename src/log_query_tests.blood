@@ -1,0 +1,73 @@
+namespace blood_gateway
+
+priv fn logged(id: str, ts: str, model: str, status: u16, input: u64, ms: u64) -> RequestRow {
+    RequestRow {
+        id: id.clone(), ts: ts.clone(), month: ts[0..7].clone(), key_id: "abc12345", app: "ci", route: model.clone(), provider: "openai", upstream: "gpt-4o",
+        status, error_type: if status >= 400 { "timeout" } else { "" }, error_message: if status >= 400 { "it 100% Timed out" } else { "" },
+        usage: Usage { input, output: 2 }, cost_nano: 1_000_000, first_byte_ms: ms / 2, total_ms: ms,
+        failures: if status >= 400 { [AttemptRow { provider: "openai", upstream: "gpt-4o", class: "timeout", status: 504, message: "slow", ms: 9 }] } else { [] },
+    }
+}
+
+priv fn found(mut db: bsqlite.Database, q: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let f = LogFilter {}
+    try { f.search(q, [ApiKey { id: "abc12345", name: "Mum's laptop", hash: "" }])? } catch { BadRequest { message } => return message }
+    std.text.join([r.id.clone() for r in log_rows(mut db, f, 10, 0)?], "")
+}
+
+test "the log can be searched, summed and grouped" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare_store(mut db)?
+        write_requests(mut db, [
+            logged("a", "2026-12-01T10:00:00Z", "fast", 200, 10, 100), logged("b", "2026-12-01T10:30:00Z", "org/m:free", 504, 50_000, 900),
+            logged("c", "2026-12-02T11:00:00Z", "fast", 200, 30, 300),
+        ])?
+        assert found(mut db, "")? == "cba"
+        assert found(mut db, "FAST")? == "ca"
+        assert found(mut db, "model:fast in>10")? == "c"
+        assert found(mut db, "status:error")? == "b"
+        assert found(mut db, "-status:error")? == "ca" && found(mut db, "status:ok")? == "ca"
+        assert found(mut db, "status:5xx")? == "b" && found(mut db, "status:504")? == "b" && found(mut db, "status<500")? == "ca"
+        assert found(mut db, "error:\"100% timed out\"")? == "b"
+        assert found(mut db, "ms>=300 ms<=300")? == "c"
+        assert found(mut db, "cost=0.001")? == "cba"
+        assert found(mut db, "org/m:free")? == "b" && found(mut db, "m:free")? == "b"
+        assert found(mut db, "key:mum's")? == "cba" && found(mut db, "laptop")? == "cba" && found(mut db, "-key:laptop")? == ""
+        assert found(mut db, "%")? == "b" && found(mut db, "' OR 1=1 --")? == ""
+        assert found(mut db, "in>lots")? == "\"in>lots\" needs a number, such as in>100"
+        assert found(mut db, "provider>5")? == "\"provider\" is text: write provider:something"
+
+        let all = LogFilter {}
+        assert log_totals(mut db, all)? == LogTotals { requests: 3, errors: 1, input: 50_040, output: 6, cost_nano: 3_000_000, median_ms: 300, p95_ms: 300 }
+        let models = log_groups(mut db, all, .Model)?
+        assert models.len() == 2 && models[0].name == "fast" && models[0].totals.requests == 2 && models[0].first_byte_ms == 100
+        let days = log_groups(mut db, all, .Day)?
+        assert days[0].name == "2026-12-01" && days[0].totals.requests == 2 && days[1].name == "2026-12-02"
+        assert log_groups(mut db, all, .Hour)?[1].name == "2026-12-02T11"
+        all.since("2026-12-02")
+        assert log_totals(mut db, all)?.requests == 1
+        all.since("2027")
+        assert log_totals(mut db, all)? == LogTotals {}
+
+        let one = read_request(mut db, "b")?
+        assert one.is_some() && read_request(mut db, "nope")?.is_none()
+        if one is .Some(q) { assert q.status == 504 && q.usage.input == 50_000 && q.failures.len() == 1 && q.failures[0].message == "slow" }
+    }
+}
+
+test "a changed key keeps its secret" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare_store(mut db)?
+        insert_key(mut db, ApiKey { id: "k1", name: "old", hash: "h", budget_nano: 5, created: "then" })?
+        let before = read_meta(mut db, "revision")?
+        assert update_key(mut db, ApiKey { id: "k1", name: "new", hash: "other", models: .Some(["a"]), limits: Limits { rpm: 7 }, revoked: true })?
+        assert !update_key(mut db, ApiKey { id: "k2", name: "x", hash: "" })?
+        let k = read_keys(mut db)?[0].clone()
+        assert k.name == "new" && k.hash == "h" && k.models == .Some(["a"]) && k.limits.rpm == 7 && k.budget_nano == 0 && !k.revoked && k.created == "then"
+        assert read_meta(mut db, "revision")? != before
+    }
+}

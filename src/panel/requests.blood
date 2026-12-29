@@ -1,0 +1,84 @@
+/// The request log, with a search and one request's details beside it.
+namespace blood_gateway
+
+priv const ROWS_PER_PAGE: u64 = 50
+
+/// The log as it is shown now, on another page of it or with one request open.
+priv fn view_link(range: str, key: str, q: str, page: u64, id: str) -> html.Url {
+    link("/requests", [("range", range.clone()), ("key", key.clone()), ("q", q.clone()), ("page", number_text(page)), ("id", id.clone())])
+}
+
+priv fn status_pill(q: RequestRow) -> html.Html {
+    if q.error_type.is_empty() && q.status < 400 { return pill("good", "${q.status}") }
+    // Nobody failed when the client itself hung up.
+    if q.status == 499 { return pill("warn", "499 hung up") }
+    if q.status < 400 { pill("bad", "${q.status} cut short") } else { pill("bad", "${q.status}") }
+}
+
+priv fn requests_page(gw: Gateway, r: Request) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let now = std.sys.Clock.wall()
+    let w = Window.of(query_value(r.query, "range"), now)
+    let q = query_value(r.query, "q").trim()
+    let key = query_value(r.query, "key")
+    let open = query_value(r.query, "id")
+    let page: u64 = std.num.min(std.num.parse_u64(query_value(r.query, "page")) ?? 0, 100_000)
+    let keys = gw.all_keys()
+    let f = LogFilter {}
+    f.since(w.start)
+    if !key.is_empty() { f.add("key_id = ?", [bsqlite.OwnedVal.text(key)]) }
+    let wrong = ""
+    try { f.search(q, keys)? } catch { BadRequest { message } => { wrong = message; f.add("0 = 1", []) } }
+    let (totals, rows, detail): (LogTotals, Vec<RequestRow>, Option<RequestRow>) = gw.db.with { mut db =>
+        (log_totals(mut db, f)?, log_rows(mut db, f, ROWS_PER_PAGE, page * ROWS_PER_PAGE)?, if open.is_empty() { .None } else { read_request(mut db, open)? })
+    }
+
+    let key_options: Vec<(str, str)> = [("", "All keys")]
+    for i in 0..keys.len() { key_options.push((keys[i].id.clone(), keys[i].name.clone())) }
+    let lines = html.each(rows) { x =>
+        let to = view_link(w.name, key, q, page, x.id)
+        let app = if x.app.is_empty() { html.Html.empty() } else { html" <span class='tag'>${x.app}</span>" }
+        html"<tr ${html.attr_if("aria-current", "true", x.id == open)}><td><a href='$to'>${time_tag(x.ts, now)}</a></td><td>${status_pill(x)}</td><td>${if x.route.is_empty() { x.path.clone() } else { x.route.clone() }}</td><td class='dim'>${x.provider}</td><td class='n'>${count_text(x.usage.input)}</td><td class='n'>${count_text(x.usage.output)}</td><td class='n'>${usd_text(x.cost_nano)}</td><td class='n'>${ms_text(x.total_ms)}</td><td>${key_name(keys, x.key_id)}$app</td></tr>"
+    }
+    let list = if rows.is_empty() { empty_card("No requests found", if q.is_empty() && key.is_empty() { "Requests appear here a moment after they finish." } else { "Try a longer time or a wider search." }, html.Html.empty()) } else {
+        table("Requests, newest first", [("When", ""), ("Status", ""), ("Model", ""), ("Provider", ""), ("In", "n"), ("Out", "n"), ("Cost", "n"), ("Time", "n"), ("Key", "")], lines)
+    }
+    let newer = if page == 0 { html.Html.empty() } else { html"<a class='button' href='${view_link(w.name, key, q, page - 1, "")}'>Newer</a>" }
+    let older = if (page + 1) * ROWS_PER_PAGE >= totals.requests { html.Html.empty() } else { html"<a class='button' href='${view_link(w.name, key, q, page + 1, "")}'>Older</a>" }
+    let aside = match detail {
+        .Some(x) => request_detail(x, keys, view_link(w.name, key, q, page, "")),
+        .None => if open.is_empty() { html.Html.empty() } else { html"<aside class='card detail'><p>This request is no longer in the log.</p></aside>" },
+    }
+    shown("Requests", "/requests", html"""
+        ${heading("Requests", "Every call, newest first. Prompts and answers are never stored.", html.Html.empty())}
+        <form class="filters" method="get" action="/backstage/requests" data-auto role="search">
+        <input type="search" name="q" value="$q" placeholder="Search: sonnet  status:error  in&gt;30000  -provider:openai" aria-label="Search requests">
+        ${select("key", "Key", key_options, key)}${select("range", "Time", [("1h", "Last hour"), ("24h", "Last 24 hours"), ("7d", "Last 7 days"), ("30d", "Last 30 days"), ("all", "All that is kept")], w.name)}<button>Search</button></form>
+        ${notice("bad", wrong)}
+        <div data-live><div class="card strip">${tile("Requests", count_text(totals.requests), "in this view")}${tile("Errors", count_text(totals.errors), error_share(totals))}${tile("Tokens", compact_text(totals.input + totals.output), "${compact_text(totals.input)} in, ${compact_text(totals.output)} out")}${tile("Cost", usd_text(totals.cost_nano), "where a price is known")}${tile("Time", ms_text(totals.median_ms), "for half, ${ms_text(totals.p95_ms)} for 95%")}</div>
+        <div class="${if aside.is_empty() { "with-detail" } else { "with-detail open" }}"><div class="log">$list<div class="pages">$newer$older</div></div>$aside</div></div>
+        <details class="fold"><summary>How to search</summary><div class="card pad"><dl>
+        <dt><code>sonnet</code></dt><dd>any name, app, error or id with this in it</dd>
+        <dt><code>model: upstream: provider: key: app: path: error: id:</code></dt><dd>one field with this in it</dd>
+        <dt><code>status:error</code> <code>status:ok</code> <code>status:4xx</code> <code>status:429</code></dt><dd>how it ended</dd>
+        <dt><code>in&gt;30000</code> <code>out&lt;10</code> <code>ms&gt;=5000</code> <code>cost&gt;0.5</code> <code>tries&gt;1</code></dt><dd>numbers; also <code>cached</code> and <code>first</code></dd>
+        <dt><code>-provider:openai</code></dt><dd>leave these out</dd><dt><code>error:"timed out"</code></dt><dd>words with a space between them</dd></dl></div></details>
+        """)
+}
+
+priv fn line(name: str, value: str) -> html.Html { if value.is_empty() { html.Html.empty() } else { html"<dt>$name</dt><dd>$value</dd>" } }
+
+priv fn request_detail(q: RequestRow, keys: Vec<ApiKey>, back: html.Url) -> html.Html {
+    let failed = html.each(q.failures) { a =>
+        html"<p><strong>${a.provider}</strong> ${a.upstream}, ${ms_text(a.ms)}<br>${a.status} ${a.class}: ${a.message}</p>"
+    }
+    let tries = if q.failures.is_empty() { html.Html.empty() } else { html"<h3>Failed tries</h3>$failed" }
+    let error = if q.error_type.is_empty() { html.Html.empty() } else { html"<h3>Error</h3><p>${q.error_type}: ${q.error_message}</p>" }
+    let source = match q.price_source { "provider" => "reported by the provider", "config" => "your price", "catalog" => "list price", _ => "no price known" }
+    html"""
+        <aside class="card detail" aria-label="Request details"><div class="top"><div><h2>${if q.route.is_empty() { q.path.clone() } else { q.route.clone() }}</h2>${status_pill(q)}</div><a class="button" href="$back">Close</a></div>
+        $error$tries<dl>${line("Time", clock_text(q.ts))}${line("Key", key_name(keys, q.key_id))}${line("App", q.app)}${line("Provider", q.provider)}${line("Provider's model", q.upstream)}${line("Path", q.path)}${line("Kind", if q.mode == "passthrough" { "passed through" } else { "unified API" })}${line("Streamed", if q.stream { "yes" } else { "no" })}${line("Tries", "${q.attempts}")}
+        ${line("First byte", if q.first_byte_ms == 0 { "" } else { ms_text(q.first_byte_ms) })}${line("Whole time", ms_text(q.total_ms))}
+        ${line("Input tokens", count_text(q.usage.input))}${line("of these cached", if q.usage.cached == 0 { "" } else { count_text(q.usage.cached) })}${line("written to cache", if q.usage.cache_write == 0 { "" } else { count_text(q.usage.cache_write) })}${line("Output tokens", count_text(q.usage.output))}${line("of these reasoning", if q.usage.reasoning == 0 { "" } else { count_text(q.usage.reasoning) })}${line("Counted by", if q.usage.estimated { "estimate" } else { "the provider" })}
+        ${line("Cost", usd_text(q.cost_nano))}${line("Price", source)}</dl><h3>Request id</h3><code>${q.id}</code></aside>
+        """
+}

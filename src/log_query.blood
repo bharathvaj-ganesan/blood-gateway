@@ -1,0 +1,137 @@
+/// The search language of the request log, turned into SQL.
+///
+/// A query is words with spaces between them, and a request must match all of them: `sonnet`,
+/// `provider:openai`, `status:error`, `in>30000`, `-app:ci`, `error:"timed out"`.
+namespace blood_gateway
+
+/// Conditions on the `requests` table. What a person typed is only ever in `values`.
+pub struct LogFilter { pub sql: str = "1 = 1", pub values: Vec<bsqlite.OwnedVal> = [] }
+
+/// A request that failed, or whose stream broke after it had begun.
+pub const IS_ERROR: str = "(status >= 400 OR error_type <> '')"
+
+pub fn LogFilter.add(mut f: LogFilter, condition: str, move values: Vec<bsqlite.OwnedVal>) {
+    f.sql.push(" AND $condition")
+    for v in move values { f.values.push(v) }
+}
+
+/// Only requests from `ts` (RFC 3339) on.
+pub fn LogFilter.since(mut f: LogFilter, ts: str) { if !ts.is_empty() { f.add("ts >= ?", [bsqlite.OwnedVal.text(ts)]) } }
+
+priv fn text_column(name: str) -> Option<str> {
+    match name {
+        "model" => .Some("route"),
+        "upstream" | "provider" | "app" | "path" | "mode" | "id" => .Some(name.clone()),
+        "error" => .Some("error_type || ' ' || error_message"),
+        _ => .None,
+    }
+}
+
+priv fn number_column(name: str) -> Option<str> {
+    match name {
+        "status" => .Some("status"),
+        "in" => .Some("input_tokens"),
+        "out" => .Some("output_tokens"),
+        "cached" => .Some("cached_tokens"),
+        "ms" => .Some("total_ms"),
+        "first" => .Some("first_byte_ms"),
+        "tries" => .Some("attempts"),
+        "cost" => .Some("cost_nano"),
+        _ => .None,
+    }
+}
+
+/// Splits at spaces outside double quotes, and drops the quotes.
+priv fn search_words(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let inside = false
+    for i in 0..q.len() {
+        let c = q.byte(i)
+        if c == '"' { inside = !inside; continue }
+        if c == ' ' && !inside {
+            if word.len() > 0 { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word.clear()
+            continue
+        }
+        word.push_byte(c)
+    }
+    if word.len() > 0 { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}
+
+/// Where a word's field name ends and its operator, or `None` for a plain word.
+priv fn operator_at(word: str) -> Option<(u64, str)> {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c == ':' || c == '=' { return .Some((i, "=")) }
+        if c == '>' || c == '<' {
+            let sign = if c == '>' { ">" } else { "<" }
+            return .Some((i, if i + 1 < word.len() && word.byte(i + 1) == '=' { "$sign=" } else { sign }))
+        }
+        if c < 'a' || c > 'z' { return .None }
+    }
+    .None
+}
+
+/// Matches a gateway key by its id or its name. The log knows only the id.
+priv fn key_condition(value: str, keys: Vec<ApiKey>) -> (str, Vec<bsqlite.OwnedVal>) {
+    let sql = "(instr(lower(key_id), ?) > 0"
+    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(value)]
+    for i in 0..keys.len() {
+        if ascii_lower(keys[i].name).contains(value) { sql.push(" OR key_id = ?"); values.push(bsqlite.OwnedVal.text(keys[i].id)) }
+    }
+    sql.push(")")
+    (sql, values)
+}
+
+priv fn status_condition(value: str) -> Option<str> {
+    match value {
+        "error" => return .Some(IS_ERROR),
+        "ok" => return .Some("NOT $IS_ERROR"),
+        _ => (),
+    }
+    if value.len() == 3 && value.ends_with("xx") && value.byte(0) >= '1' && value.byte(0) <= '5' {
+        let class = (value.byte(0) - '0').to_u64()
+        return .Some("status BETWEEN ${class * 100} AND ${class * 100 + 99}")
+    }
+    .None
+}
+
+/// Adds the conditions of a search. `keys` gives key names their ids.
+pub fn LogFilter.search(mut f: LogFilter, q: str, keys: Vec<ApiKey>) fails { BadRequest } {
+    for given in search_words(q) {
+        let not = given.len() > 1 && given.starts_with("-")
+        let word = if not { given[1..given.len()].clone() } else { given.clone() }
+        let (condition, values) = word_condition(word, keys)?
+        f.add(if not { "NOT ($condition)" } else { condition }, move values)
+    }
+}
+
+priv fn word_condition(word: str, keys: Vec<ApiKey>) -> (str, Vec<bsqlite.OwnedVal>) fails { BadRequest } {
+    if operator_at(word) is .Some(at) {
+        let (end, op) = at
+        let field = word[0..end].clone()
+        let skip = if op.len() == 2 { 2 } else { 1 }
+        let value = ascii_lower(word[end + skip..word.len()])
+        if field == "status" && op == "=" { if status_condition(value) is .Some(sql) { return (sql, []) } }
+        if field == "key" && op == "=" { return key_condition(value, keys) }
+        if text_column(field) is .Some(column) {
+            if op != "=" { fail BadRequest { message: "${quoted(field)} is text: write $field:something" } }
+            return ("instr(lower($column), ?) > 0", [bsqlite.OwnedVal.text(value)])
+        }
+        if number_column(field) is .Some(column) {
+            let number: f64 = std.num.parse_f64(value) ?? fail BadRequest { message: "${quoted(word)} needs a number, such as $field>100" }
+            if field == "cost" { number = number * 1_000_000_000.0 }
+            return ("$column $op ?", [.Real(number)])
+        }
+        // Model names contain colons too, so an unknown field is part of a plain word.
+    }
+    let value = ascii_lower(word)
+    let (sql, values) = key_condition(value, keys)
+    for column in ["route", "upstream", "provider", "app", "error_type", "error_message", "id"] {
+        sql.push(" OR instr(lower($column), ?) > 0")
+        values.push(bsqlite.OwnedVal.text(value))
+    }
+    ("($sql)", values)
+}

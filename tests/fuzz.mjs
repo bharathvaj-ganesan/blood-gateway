@@ -80,15 +80,20 @@ const send = (method, path, body, headers = {}) => new Promise(done => {
 });
 const raw = bytes => new Promise(done => { const s = net.connect(PORT, "127.0.0.1", () => s.end(bytes)); s.resume(); s.on("close", () => done()); s.on("error", () => done()); });
 const noise = () => Buffer.from(Array.from({ length: rnd(200) }, () => rnd(256)));
+const words = ["", "1", "-1", "0", "18446744073709551615", "99999999999999999999999", "1e308", "nan", "é", "\u0000", "\ud800", "a\r\nb: c", "a".repeat(300), "2030-01-01", "2030-13-41", "30d", "all", "cost", "key", "openai_compatible", "gemini", "http://127.0.0.1:1", "https://[::1", "p 3", "oai1/m 2\noai2/m", "{\"a\":1", "[]", "status:error", "status:4xx", "in>3", "cost<0.0000000001", "ms>=1e99", "-", "\"", "\"a b", "-model:\"x", "error:", "%_'", "/backstage/keys", "//x", "openai-sdk"];
+const query = names => names.filter(() => rnd(3) === 0).map(n => n + "=" + encodeURIComponent(pick(words).toWellFormed())).join("&");
 const one = () => {
   const model = pick(names) + "/m";
-  switch (rnd(12)) {
+  switch (rnd(14)) {
     case 0: return raw(Buffer.concat([Buffer.from(pick(["", "GET / HTTP/1.1\r\n", "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n", "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n", "POST /v1/messages HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nAuthorization: Bearer " + KEY + "\r\n\r\nfffffffffffffffff\r\n", "POST /v1/messages HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n", "GET // HTTP/1.1\r\nHost: a\r\n\r\n"])), noise()]));
     case 1: return send("POST", "/v1/embeddings", text(damage({ model, input: ["a", "b"] })));
     case 2: return send("POST", "/v1/messages/count_tokens", text(damage(anthropic(model))));
     case 3: return send("POST", `/${pick(names)}/${pick(["v1/chat/completions", "v1/messages", "v1beta/models/m:streamGenerateContent?key=1&alt=sse", "v1beta/models/%3A%ff:x", "..", "%", "?&=", "v1beta/models/"])}`, text(damage(openai("m"))));
     case 4: return send(pick(["GET", "POST", "PUT", "HEAD"]), "/backstage/" + pick(["", "metrics", "api/keys", "api/overview", "api/requests?limit=-1", "api/requests?limit=99999999999999999999999", "api/keys/x/revoke", "api/keys//revoke"]), pick(["", text(damage({ name: "n", models: ["a"], rpm: 5, budget_usd: 1.5, expires: "2030-01-01" }))]));
     case 5: return send(pick(["GET", "HEAD", "DELETE"]), pick(["/v1/models", "/", "/health", "/v1", "//", "/v1/", "/" + pick(names), "/" + pick(names) + "/", "/backstage"]), "");
+    case 12: return send("GET", "/backstage/" + pick(["", "requests", "requests", "providers", "providers/edit", "models/edit", "routes/edit", "keys", "keys/edit", "connect", "status", "settings", "é"]) + "?" + query(["q", "range", "show", "by", "page", "key", "id", "name", "app", "model", "done"]), "");
+    case 13: return send("POST", "/backstage/" + pick(["providers/save", "providers/check", "providers/remove", "models/save", "models/remove", "routes/save", "routes/remove", "keys/save", "keys/revoke", "settings/limits", "settings/text", "login", "logout"]),
+      query(["name", "id", "fresh", "kind", "base_url", "keys", "models", "rpm", "tpm", "concurrency", "budget", "expires", "provider", "input", "max_tokens", "targets", "fallback", "attempts", "days", "revision", "config", "token", "next"]) + (rnd(3) ? "" : "%&=%zz&&\u0000"), { "sec-fetch-site": pick(["same-origin", "same-origin", "same-origin", "cross-site"]) });
     case 6: case 7: case 8: return send("POST", "/v1/messages", text(damage(anthropic(model))));
     default: return send("POST", "/v1/chat/completions", text(damage(openai(model))));
   }
