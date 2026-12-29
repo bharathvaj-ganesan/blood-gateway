@@ -3,9 +3,7 @@
 One small server in front of OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-compatible API.
 Your apps get their own keys, limits and budgets, and the provider keys stay in one place.
 
-It is a rewrite in [Blood](https://github.com/anomalyco/blood) of
-[AshikNesin/tiny-ai-gateway](https://github.com/AshikNesin/tiny-ai-gateway), which is written in Go.
-The behaviour follows the original, the code is new.
+It is written in [Blood](https://github.com/anomalyco/blood).
 
 > **Blood is pre-alpha and its TLS library has not been audited.** Treat this as an experiment. Do
 > not put it in front of keys or traffic that you cannot afford to lose.
@@ -51,10 +49,11 @@ A model is a route, a configured name, or `provider/model`.
   fallbacks. The client gets its `200` only when the provider's first useful event is there, so an
   error at the start of a stream is still retried. Nothing is retried after that.
 - **Pauses.** Five failures in a row pause a deployment for 30 seconds, doubling to 5 minutes. A 429
-  pauses the provider key for its `Retry-After`. A refused key waits 5 minutes.
+  pauses the provider key for its `Retry-After`. A refused key waits 5 minutes. A 403
+  pauses only that model.
 - **Limits per key.** Requests and tokens per minute, requests at the same time, a monthly budget in
   dollars, a list of models, an expiry date. Running requests hold part of the budget, so many at once
-  cannot overspend it by much.
+  cannot overspend it by much. Image data is not counted as tokens.
 - **Costs.** The provider's reported cost, else your configured price, else the list price from
   [models.dev](https://models.dev). That list is fetched once a day; `GATEWAY_PRICES=off` stops it.
   **A model without any price counts as $0, and budgets do not limit it.**
@@ -77,10 +76,8 @@ For more, see [config.example.json](config.example.json):
 ./blood_gateway config import my.json     # a running gateway picks it up within about a second
 ```
 
-The configuration lives in the database, and the page can edit it too. Field names match the original's
-YAML, so `yq -o=json` converts its file. Fields for
-parts left out here, such as `body_retention_days`, are refused by name. Provider keys are always named as
-`env:NAME`; a key pasted into the file is refused.
+The configuration lives in the database, and the page can edit it too. Unknown fields are refused by
+name. Provider keys are always named as `env:NAME`; a key pasted into the file is refused.
 
 Private addresses and plain `http://` need `"allow_private": true` on that provider.
 
@@ -96,16 +93,6 @@ Private addresses and plain `http://` need `"allow_private": true` on that provi
 - **One stream event may be at most 1 MiB.**
 - One process per database. It has no TLS of its own: put a reverse proxy in front of it, which also
   protects it from clients that open connections and send nothing.
-
-## Differences from the original
-
-Left out: Tailscale, the Antigravity worker, stored request bodies, provider keys sealed in the
-database, live model lists from providers, and the React admin app.
-
-Changed: budgets are held while a request runs; a request larger than its key's whole token allowance
-waits its turn instead of never fitting; image data is not counted as tokens; request bodies are held
-in memory before they are read, not after; a provider's 403 pauses one model, not the whole key;
-failed attempts are logged; keys start with `bgw_`.
 
 ## Working on it
 
