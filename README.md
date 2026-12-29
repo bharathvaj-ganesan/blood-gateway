@@ -116,3 +116,7 @@ they come in (`sane_count`), and the fuzzer checks that nothing gets through.
 | `gateway.blood`, `tasks.blood` | shared state, workers, background tasks |
 | `config.blood`, `keys.blood`, `store.blood`, `catalog.blood` | settings, client keys, SQLite, prices |
 | `admin.blood`, `admin_page.blood`, `main.blood` | the operator's side, the command line |
+
+## License
+
+[MIT](LICENSE)
