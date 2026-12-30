@@ -1,13 +1,12 @@
-<img src="docs/logo.svg" width="80" alt="">
+![One gateway for every AI model. The name blood-gateway glows in front of a gate and stands in a red pool, next to a white pixel drop that holds a key.](docs/banner.png)
 
 # blood-gateway
 
-A 6.4 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-compatible API. Your apps get their own keys, limits and budgets, and the provider keys stay in one place. Written in [Blood](https://github.com/anomalyco/blood).
+A 7.4 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-compatible API. Your apps get their own keys, limits and budgets, and the provider keys stay in one place. Written in [Blood](https://github.com/anomalyco/blood).
 
-<!-- Placeholder. When the video is ready, save it as docs/film.mp4, replace docs/film.png with a frame from it, and use:
-[![Watch the video](docs/film.png)](docs/film.mp4)
--->
-![Video coming soon](docs/film.png)
+[![Watch the film](docs/media/film.jpg)](https://github.com/bharathvaj-ganesan/blood-gateway/raw/main/docs/media/film.mp4)
+
+[Watch the film](https://github.com/bharathvaj-ganesan/blood-gateway/raw/main/docs/media/film.mp4)
 
 ## Why I built this
 
