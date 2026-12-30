@@ -32,9 +32,11 @@ pub struct Loop {
 pub fn Loop.new() -> Loop { Loop { inbox: std.sync.Channel.unbounded(), waker: std.sync.Mutex.new(.None) } }
 
 /// Wakes the loop, so that it looks at its inbox.
-pub fn Loop.wake(l: Loop) {
+pub fn Loop.wake(l: Loop) { ring(l.waker) }
+
+pub fn ring(waker: std.sync.Mutex<Option<std.sys.Waker>>) {
     // Ringing under the lock could deadlock, so a second handle is taken out of it first.
-    let handle: Option<std.sys.Waker> = l.waker.with { mut w => match w { .Some(k) => .Some(k.share()), .None => .None } }
+    let handle: Option<std.sys.Waker> = waker.with { mut w => match w { .Some(k) => .Some(k.share()), .None => .None } }
     if move handle is .Some(k) { k.wake(); k.release() }
 }
 

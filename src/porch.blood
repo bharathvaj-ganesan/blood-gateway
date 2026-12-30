@@ -1,0 +1,121 @@
+/// The porch: one thread that watches every idle connection until its client sends something.
+///
+/// An idle connection holds no worker, so there is never a reason to close one in a hurry. That
+/// matters because closing it without a word loses the request a client is just sending.
+namespace blood_gateway
+
+/// How long a connection may stay idle. Longer than clients and proxies usually keep one, so that
+/// it is nearly always their side that closes it.
+priv const PATIENCE_NS: u64 = 150_000_000_000
+/// The same while few more connections may be opened.
+priv const CROWDED_NS: u64 = 5_000_000_000
+/// How often to look for those that waited too long.
+priv const LOOK_NS: u64 = 250_000_000
+
+pub struct Porch {
+    inbox: std.sync.Channel<Conn>,
+    /// Set once the thread runs.
+    waker: std.sync.Mutex<Option<std.sys.Waker>>,
+}
+
+pub fn Porch.new() -> Porch { Porch { inbox: std.sync.Channel.unbounded(), waker: std.sync.Mutex.new(.None) } }
+
+/// Makes the porch look at its inbox, or notice that the gateway stops.
+pub fn Porch.wake(p: Porch) { ring(p.waker) }
+
+pub fn Porch.close(p: Porch) { std.sync.Channel.close(p.inbox); p.wake() }
+
+pub fn Porch.drop(move p: Porch) needs { std.sys.Net, std.sys.Poll } {
+    let Porch { inbox, waker } = move p
+    std.sync.Channel.close_drain(move inbox) { move c => c.drop() }
+    if std.sync.Mutex.into_inner(move waker) is .Some(k) { k.release() }
+}
+
+/// Leaves a connection here until its next request begins.
+pub fn Gateway.await_next(gw: Gateway, move conn: Conn) needs { std.sys.Net, std.sys.Poll } {
+    conn.rest()
+    match move gw.porch.inbox.send(move conn) {
+        .Ok(_) => gw.porch.wake(),
+        // Not reached: the inbox closes after the last connection does.
+        .Err(.Full { item }) => gw.let_go(move item),
+        .Err(.Closed { item }) => gw.let_go(move item),
+    }
+}
+
+/// Closes a connection that has nothing left to send or read.
+priv fn Gateway.let_go(gw: Gateway, move conn: Conn) needs { std.sys.Net, std.sys.Poll } {
+    conn.drop()
+    let _ = gw.open.fetch_sub(1, .AcqRel)
+}
+
+priv struct Guest { conn: Conn, since: u64 }
+
+/// Runs the porch until its inbox is closed and the last connection has left.
+pub fn run_porch(gw: Gateway) needs { Io } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let handle = poll.waker(std.sys.WAKE_TOKEN)?
+    let fresh: Option<std.sys.Waker> = .Some(move handle)
+    let old: Option<std.sys.Waker> = gw.porch.waker.with { mut w => std.mem.replace(mut w, std.mem.replace(mut fresh, .None)) }
+    if move old is .Some(k) { k.release() }
+    if move fresh is .Some(k) { k.release() }
+    let guests = Vec.new_linear<Option<Guest>>()
+    defer Vec.drain_with(move guests) { move g => if move g is .Some(left) { left.leave(gw) } }
+    let free: Vec<u64> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    let look_at: u64 = 0
+    loop {
+        let open = true
+        loop {
+            match move gw.porch.inbox.try_recv() {
+                .Ok(conn) => {
+                    let i = if free.len() > 0 { free.pop() ?? 0 } else { guests.push_linear(.None); guests.len_linear() - 1 }
+                    // What has arrived already is reported too.
+                    let watched = try { std.sys.Poll.register_fd(mut poll, conn.socket(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+                    if watched {
+                        if move std.mem.replace(mut guests[i], .Some(Guest { conn: move conn, since: std.sys.Clock.now() })) is .Some(g) { g.leave(gw) }
+                    } else {
+                        free.push(i)
+                        gw.let_go(move conn)
+                    }
+                },
+                .Err(e) => { if e is .Closed { open = false }; break },
+            }
+        }
+        let taken = guests.len_linear() - free.len()
+        if !open && taken == 0 { return }
+        // Nobody to look after: only the waker matters.
+        let _ = std.sys.Poll.wait(mut poll, mut ready, if taken == 0 { .None } else { .Some(LOOK_NS) })?
+        for ev in ready {
+            if ev.token.raw < guests.len_linear() { visit(gw, mut poll, mut guests, mut free, ev.token.raw, false) }
+        }
+        let now = std.sys.Clock.now()
+        if now < look_at && !gw.stopping() { continue }
+        look_at = now + LOOK_NS
+        let crowded = gw.open.load(.Acquire) * 4 >= gw.options.connections * 3
+        let patience = if gw.stopping() { 0 } else if crowded { CROWDED_NS } else { PATIENCE_NS }
+        for i in 0..guests.len_linear() {
+            let over = match guests[i] { .Some(g) => g.since + patience <= now, .None => false }
+            if over { visit(gw, mut poll, mut guests, mut free, i, true) }
+        }
+    }
+}
+
+/// Sees what a connection is up to. It goes to a worker if a request has begun, even when its time
+/// is over, and is closed if the client left or `over` says so.
+priv fn visit(gw: Gateway, mut poll: std.sys.Poller, mut guests: Vec<Option<Guest>>, mut free: Vec<u64>, i: u64, over: bool) needs { Io } {
+    let .Some(g) = std.mem.replace(mut guests[i], .None) else { return }
+    let news = g.conn.look()
+    if news is .Nothing && !over {
+        if move std.mem.replace(mut guests[i], .Some(move g)) is .Some(other) { other.leave(gw) }
+        return
+    }
+    std.sys.Poll.deregister_fd(mut poll, g.conn.socket()) ?? ()
+    free.push(i)
+    if news is .Some { let Guest { conn, .. } = move g; gw.give_back(.Again { conn: move conn }) } else { g.leave(gw) }
+}
+
+priv fn Guest.leave(move g: Guest, gw: Gateway) needs { std.sys.Net, std.sys.Poll } {
+    let Guest { conn, .. } = move g
+    gw.let_go(move conn)
+}

@@ -40,7 +40,7 @@ priv fn front_page(gw: Gateway, next: str, name: str, wrong: str, said: str) -> 
         <form class="card" method="post" action="/backstage/login">${notice("bad", wrong)}${notice("good", said)}${hidden("next", next)}
         ${user_name_field(name)}${secret_field("Password", "password", "current-password", "", true)}
         <button class="strong">Sign in</button></form>$join
-        <details class="fold"><summary>Forgot your password?</summary><p>An admin can give you a new one on the Users page. An admin who is locked out can run <code>blood_gateway users password NAME</code> on the machine of the gateway.</p></details>
+        <details class="fold"><summary>Forgot your password?</summary><p>Ask an admin for a new one.</p></details>
         """)
 }
 

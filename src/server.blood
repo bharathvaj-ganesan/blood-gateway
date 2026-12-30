@@ -1,10 +1,6 @@
 /// The gateway's routes: which path does what, and what a client is told when something is wrong.
 namespace blood_gateway
 
-/// An idle connection is kept for five seconds, in slices.
-priv const IDLE_SLICE_NS: u64 = 100_000_000
-priv const IDLE_SLICES: u64 = 50
-
 /// Does one piece of work. What it waits for longest, a provider, it leaves to a loop.
 pub fn Gateway.attend(gw: Gateway, move w: Work) needs { Io, std.sys.Fs } {
     match move w {
@@ -18,25 +14,23 @@ pub fn Gateway.attend(gw: Gateway, move w: Work) needs { Io, std.sys.Fs } {
 /// Serves requests until the connection closes or a loop takes it.
 priv fn serve_next(gw: Gateway, move conn: Conn) needs { Io, std.sys.Fs } {
     let .Some(r) = conn.next_request() else { return gw.hang_up(move conn) }
-    // Others are waiting for a worker, so this client does not keep one to itself.
-    if gw.stopping() || gw.conns.len() > 0 { conn.keep_alive = false }
+    // Said in the answer, so that the client sends nothing more here.
+    if gw.stopping() { conn.keep_alive = false }
     match handle(gw, mut conn, r) {
         .Some(plan) => if fly(gw, Flight.new(move conn, move plan), .None) is .Some(after) { stay(gw, move after) },
         .None => stay(gw, move conn),
     }
 }
 
-/// Waits for the next request on a connection. The worker is lent, not given: it leaves as soon as
-/// someone else waits.
+/// What becomes of a connection after an answer. A next request that is here already waits its turn
+/// behind other clients.
 priv fn stay(gw: Gateway, move conn: Conn) needs { Io } {
-    let quiet: u64 = 0
-    while conn.keep_alive && !gw.stopping() {
-        let .Some(ready) = conn.wait_idle(IDLE_SLICE_NS) else { break }
-        if ready { return gw.give_back(.Again { conn: move conn }) }
-        quiet += 1
-        if quiet >= IDLE_SLICES || gw.conns.len() > 0 { break }
+    if !conn.keep_alive || gw.stopping() { return gw.hang_up(move conn) }
+    match conn.look() {
+        .Some => gw.give_back(.Again { conn: move conn }),
+        .Nothing => gw.await_next(move conn),
+        .Gone => gw.hang_up(move conn),
     }
-    gw.hang_up(move conn)
 }
 
 priv fn Gateway.hang_up(gw: Gateway, move conn: Conn) needs { Io } {
@@ -143,15 +137,15 @@ priv fn doubled_v1(mut conn: Conn, r: Request, rest: str) -> bool needs { Io } {
     true
 }
 
-/// Answers a refused request and records it.
-priv fn answer_refusal(gw: Gateway, mut conn: Conn, mut call: Call, f: Refusal) needs { Io } {
+/// Answers a refused request and records it, unless `kept` is false.
+priv fn answer_refusal(gw: Gateway, mut conn: Conn, mut call: Call, f: Refusal, kept: bool = true) needs { Io } {
     call.note_error(f.kind, f.message)
     if f.retry_after_ms > 0 { set_header(mut call.headers, "Retry-After", "${(f.retry_after_ms + 999) / 1000}") }
     if f.last_word { set_header(mut call.headers, "X-Should-Retry", "false") }
     set_header(mut call.headers, "Content-Type", "application/json")
     gw.live.with { mut l => l.count("gateway_refused_total{reason=\"${f.kind}\"}", 1) }
     // Finished first: a client that asks again at once must find its slot free.
-    gw.finish(mut call, f.status)
+    if kept { gw.finish(mut call, f.status) }
     let _ = conn.respond(f.status, call.headers, error_body(call.format, f.status, f.kind, f.message, call.row.id))
 }
 
@@ -159,21 +153,21 @@ priv fn answer_refusal(gw: Gateway, mut conn: Conn, mut call: Call, f: Refusal) 
 priv fn settle(gw: Gateway, mut conn: Conn, mut call: Call, outcome: Option<Failure>) needs { Io } {
     let .Some(f) = outcome else { return gw.finish(mut call, 200) }
     let status = if f.status < 400 { 502 } else { f.status }
-    let message = f.message.clone()
-    if f.class is .UpstreamAuth && f.status < 500 {
-        // The gateway's own key was refused. A 401 would make the client doubt its key instead.
-        status = 502
-        message = "the provider ${quoted(call.row.provider)} refused the gateway's API key (${f.status}: ${f.message})"
-    }
+    let message = f.told()
+    // The gateway's own key was refused. A 401 would make the client doubt its key instead.
+    let own_key = f.class is .UpstreamAuth && f.status < 500
+    if own_key { status = 502 }
     call.note_error(f.class.text(), message)
     if f.class is .ClientCanceled { conn.keep_alive = false; return gw.finish(mut call, 499) }
     if call.committed { return gw.finish(mut call, 200) }
-    if call.row.mode == "passthrough" {
+    if call.row.mode == "passthrough" && !own_key {
         if call.provider_error is .Some(p) {
             let headers = p.headers.clone()
+            let packed = headers.find_index({ h => ascii_lower(h.0) == "content-encoding" }).is_some()
+            let body = if packed { p.body.clone() } else { std.bytes.of_str(without_accounts(std.text.from_utf8_lossy(p.body))) }
             for h in call.headers { set_header(mut headers, h.0, h.1) }
             gw.finish(mut call, p.status)
-            let _ = conn.respond(p.status, headers, p.body)
+            let _ = conn.respond(p.status, headers, body)
             return
         }
     }
@@ -196,23 +190,9 @@ pub fn Gateway.resolve(gw: Gateway, format: Kind, model: str) -> Resolved fails 
             name = "anthropic/$model"
             chain = s.config.chain(name)
         }
-        if chain.len() == 0 { fail refuse(404, "model_not_found", unknown_model(s.config, model)) }
+        if chain.len() == 0 { fail refuse(404, "model_not_found", "unknown model ${quoted(model)}: GET /v1/models lists what this key may use, and any other model is written provider/model") }
         Resolved { names: s.config.same_model(name), name, chain }
     }
-}
-
-priv fn unknown_model(c: Config, name: str) -> str {
-    let providers: Vec<str> = []
-    for i in 0..c.providers.len() { if c.providers[i].problem.is_empty() { providers.push(c.providers[i].name.clone()) } }
-    if providers.len() == 0 {
-        return "unknown model ${quoted(name)}: no provider has a key yet; set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY, or configure a provider"
-    }
-    let known: Vec<str> = []
-    for i in 0..c.routes.len() { known.push(c.routes[i].name.clone()) }
-    for i in 0..c.models.len() { known.push(c.models[i].name.clone()) }
-    if known.len() > 10 { known.truncate(10); known.push("...") }
-    let hint = if known.len() > 0 { " or one of: ${std.text.join(known, ", ")}" } else { "" }
-    "unknown model ${quoted(name)}: use provider/model (providers: ${std.text.join(providers, ", ")})$hint"
 }
 
 priv fn as_refusal(e: BadRequest) -> Refusal { refuse(400, "invalid_request_error", e.message) }
@@ -357,6 +337,10 @@ priv fn passthrough(gw: Gateway, mut conn: Conn, r: Request) -> Option<Plan> nee
     let found: Option<(u64, Kind)> = gw.snapshot.with { mut s =>
         match s.config.passthrough_provider(name) { .Some(i) => .Some((i, s.config.providers[i].kind)), .None => .None }
     }
+    // Without a key, the answer is the same whether there is such a provider or not.
+    let format: Kind = if r.header("anthropic-version").is_empty() { .OpenAi } else { .Anthropic }
+    let now = std.sys.Clock.wall()
+    let stranger: Option<Refusal> = try { let _ = gw.snapshot.with { mut s => check_key(s.keys, presented_key(r, true), now)? }; .None } catch { e => .Some(e) }
     let .Some(p) = found else {
         for word in ["chat", "completions", "messages", "embeddings", "models", "responses"] {
             if name == word {
@@ -365,9 +349,11 @@ priv fn passthrough(gw: Gateway, mut conn: Conn, r: Request) -> Option<Plan> nee
                 return .None
             }
         }
+        if stranger is .Some(why) { let call = Call.new("passthrough", format, r); answer_refusal(gw, mut conn, mut call, why, false); return .None }
         not_found(mut conn, .OpenAi, "no provider named ${quoted(name)}; the unified API is under /v1/, and a provider's own API under /{provider}/")
         return .None
     }
+    if stranger is .Some(why) { let call = Call.new("passthrough", format, r); answer_refusal(gw, mut conn, mut call, why); return .None }
     if path.starts_with("v1/v1/") { let _ = doubled_v1(mut conn, r, path[3..path.len()]); return .None }
     let (pi, kind) = p
     let call = Call.new("passthrough", kind, r)

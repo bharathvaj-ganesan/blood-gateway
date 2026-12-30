@@ -67,6 +67,9 @@ priv fn read_key_request(body: [u8], base: Limits) -> KeyRequest fails { ConfigE
     }
 }
 
+/// The same for everybody who may not come in, so that it tells nothing about the setup.
+priv const NOT_YOU: str = "not authorized"
+
 /// Whether this request may use the operator's side. Without an admin token that takes a server
 /// that only this machine can reach, and a request that no other web page could have sent.
 priv fn admin_refusal(gw: Gateway, r: Request) -> Option<(u16, str)> {
@@ -75,24 +78,23 @@ priv fn admin_refusal(gw: Gateway, r: Request) -> Option<(u16, str)> {
         let token = if given.starts_with("Bearer ") { given[7..given.len()].clone() } else { "" }
         // Hashes have the same length, so the comparison tells nothing about the token's.
         if std.crypto.ct_eq(hash_secret(token), hash_secret(gw.options.admin_token)) { return .None }
-        return .Some((401, "send the admin token as Authorization: Bearer"))
+        return .Some((401, NOT_YOU))
     }
     // Otherwise this would be a way around the panel's login.
-    if gw.has_users() { return .Some((403, "this gateway has accounts, so its API needs GATEWAY_ADMIN_TOKEN")) }
-    if open_side_refusal(gw, r) is .Some(why) { return .Some((403, why)) }
+    if gw.has_users() || !from_here(gw, r) { return .Some((401, NOT_YOU)) }
     if r.header("x-requested-with") != "blood-gateway" { return .Some((403, "send the header X-Requested-With: blood-gateway")) }
     .None
 }
 
-/// Why something that asks for no secret is closed to this request: only this machine may use it.
-pub fn open_side_refusal(gw: Gateway, r: Request) -> Option<str> {
+/// Whether a request comes from this machine, to a gateway that only this machine can reach. A
+/// proxy says that it passes something on.
+pub fn from_here(gw: Gateway, r: Request) -> bool {
     let own = gw.options.addr.text()
-    if !own.starts_with("127.") && !own.starts_with("[::1]") { return .Some("the API is off: set GATEWAY_ADMIN_TOKEN to use it on a public address") }
+    if !own.starts_with("127.") && !own.starts_with("[::1]") { return false }
+    if !r.header("x-forwarded-for").is_empty() || !r.header("forwarded").is_empty() { return false }
     let host = ascii_lower(r.header("host"))
-    let colon = host.find(":") ?? host.len()
-    let name = if host.starts_with("[::1]") { "localhost" } else { host[0..colon].clone() }
-    if name != "localhost" && name != "127.0.0.1" { return .Some("the API without a token answers only to localhost") }
-    .None
+    let name = if host.starts_with("[::1]") { "localhost" } else { host[0..host.find(":") ?? host.len()].clone() }
+    name == "localhost" || name == "127.0.0.1"
 }
 
 pub fn admin(gw: Gateway, mut conn: Conn, r: Request) needs { Io, std.sys.Fs } {

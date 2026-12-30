@@ -138,7 +138,7 @@ pub fn Encoder.write(mut e: Encoder, ev: Event, mut out: std.bytes.Bytes) {
         return
     }
     if ev is .Failed { failure } {
-        let body = error_body(e.format, failure.status, failure.class.text(), failure.message, e.id)
+        let body = error_body(e.format, failure.status, failure.class.text(), failure.told(), e.id)
         push_sse(mut out, if e.format is .Anthropic { "error" } else { "" }, body)
         return
     }

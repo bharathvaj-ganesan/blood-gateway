@@ -182,3 +182,13 @@ test "retry-after accepts seconds and dates" {
     assert retry_after_ms("soon", now) == 0
     assert retry_after_ms("-4", now) == 0
 }
+
+test "clients do not hear about the gateway's accounts" {
+    assert without_accounts("Rate limit reached for gpt-4o in organization org-AbCdEf123456 on tokens") == "Rate limit reached for gpt-4o in organization org-... on tokens"
+    assert without_accounts("Incorrect API key provided: sk-proj-abc****wxyz.") == "Incorrect API key provided: sk-...."
+    assert without_accounts("proj_abcdef123, AIzaSyA1234567") == "proj_..., AIza..."
+    for plain in ["", "org-wide task-list risk-averse-people", "sk-", "Größe é org-", "disk-abcdefgh"] { assert without_accounts(plain) == plain }
+    assert Failure { status: 502, class: .Connect, message: "could not find the provider's address: llm.internal" }.told() == "could not connect to the provider"
+    assert Failure { status: 401, class: .UpstreamAuth, message: "Incorrect API key provided: abc" }.told() == "the provider refused the gateway's API key"
+    assert Failure { status: 400, class: .ContextLength, message: "too long" }.told() == "too long"
+}

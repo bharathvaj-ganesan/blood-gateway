@@ -48,7 +48,7 @@ priv fn requests_page(gw: Gateway, r: Request, who: Viewer) -> Answer needs { st
     let newer = if page == 0 { html.Html.empty() } else { html"<a class='button' href='${view_link(w.name, key, q, page - 1, "")}'>Newer</a>" }
     let older = if (page + 1) * ROWS_PER_PAGE >= totals.requests { html.Html.empty() } else { html"<a class='button' href='${view_link(w.name, key, q, page + 1, "")}'>Older</a>" }
     let aside = match detail {
-        .Some(x) => request_detail(x, keys, view_link(w.name, key, q, page, "")),
+        .Some(x) => request_detail(x, who, keys, view_link(w.name, key, q, page, "")),
         .None => if open.is_empty() { html.Html.empty() } else { html"<aside class='card detail'><p>This request is no longer in the log.</p></aside>" },
     }
     shown("Requests", "/requests", html"""
@@ -70,9 +70,11 @@ priv fn requests_page(gw: Gateway, r: Request, who: Viewer) -> Answer needs { st
 
 priv fn line(name: str, value: str) -> html.Html { if value.is_empty() { html.Html.empty() } else { html"<dt>$name</dt><dd>$value</dd>" } }
 
-priv fn request_detail(q: RequestRow, keys: Vec<ApiKey>, back: html.Url) -> html.Html {
+priv fn request_detail(q: RequestRow, who: Viewer, keys: Vec<ApiKey>, back: html.Url) -> html.Html {
     let failed = html.each(q.failures) { a =>
-        html"<p><strong>${a.provider}</strong> ${a.upstream}, ${ms_text(a.ms)}<br>${a.status} ${a.class}: ${a.message}</p>"
+        // The whole message can name addresses and the gateway's account.
+        let why = if who.is_admin() { "${a.class}: ${a.message}" } else { a.class.clone() }
+        html"<p><strong>${a.provider}</strong> ${a.upstream}, ${ms_text(a.ms)}<br>${a.status} $why</p>"
     }
     let tries = if q.failures.is_empty() { html.Html.empty() } else { html"<h3>Failed tries</h3>$failed" }
     let error = if q.error_type.is_empty() { html.Html.empty() } else { html"<h3>Error</h3><p>${q.error_type}: ${q.error_message}</p>" }
