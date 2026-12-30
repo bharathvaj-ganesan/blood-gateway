@@ -8,6 +8,8 @@ A 7.4 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-com
 
 [Watch the film](https://bharathvaj-ganesan.github.io/blood-gateway/media/film.mp4) or visit [the website](https://bharathvaj-ganesan.github.io/blood-gateway/), where you can try the budgets, keys and fallbacks in small demos.
 
+[![Deploy to Coolify](docs/media/deploy-coolify.svg)](docs/docker.md#coolify)
+
 ## Why I built this
 
 I wanted a personal AI gateway that works with the AI tools I already use, and that I can share with my family. Each person or tool gets its own key, so I can see who uses what and what it costs. I can also set a monthly budget, choose which models a key may use, or revoke it.
@@ -34,7 +36,9 @@ Keep a copy of `blood-gateway.env` somewhere safe. The secret in it encrypts the
 
 Only the machine itself reaches the port. If it is a server, `ssh -L 8080:127.0.0.1:8080 YOUR-SERVER` brings the panel to your own computer. To use the gateway from elsewhere for good, put [TLS in front](docs/docker.md#tls-in-front).
 
-[Run it with Docker, Compose or Coolify](docs/docker.md) has the rest: a Compose file, a template for Coolify, [backups](docs/docker.md#back-up-and-restore), [updates](docs/docker.md#update), and [Ollama on the same machine](docs/docker.md#ollama-and-other-providers-on-the-host).
+If your server runs Coolify, [deploy it there](docs/docker.md#coolify): paste one file and deploy.
+
+[Run it with Docker, Compose or Coolify](docs/docker.md) has the rest: a Compose file, [backups](docs/docker.md#back-up-and-restore), [updates](docs/docker.md#update), and [Ollama on the same machine](docs/docker.md#ollama-and-other-providers-on-the-host).
 
 ### Set it up
 

@@ -73,18 +73,21 @@ Don't leave out `-v` either, or the data goes into a volume without a name that 
 
 ## Coolify
 
-The template is [`deploy/coolify/blood-gateway.yaml`](../deploy/coolify/blood-gateway.yaml). It isn't in Coolify's own list of services, so you paste it.
-
-1. In your project, choose **+ New**, then **Docker Compose Empty**. Paste the template and save.
-2. Open the settings of the `gateway` service and set its domain with `https://` and the port of the container: `https://ai.example.com:8080`. The port is not part of the address people use. The domain that Coolify makes up starts with `http://`, and passwords would travel in the clear.
-3. Deploy, and wait until it is healthy.
-4. Open **Terminal**, choose the `gateway` container and make the first account:
+1. Copy [this file](https://raw.githubusercontent.com/bharathvaj-ganesan/blood-gateway/main/deploy/coolify/blood-gateway.yaml).
+2. In your project in Coolify, choose **+ New**, then **Docker Compose Empty**. Paste the file and save.
+3. Set the domain of the `gateway` service to `https://` with your name and the port `8080`, such as `https://ai.example.com:8080`.
+4. Choose **Deploy**, and wait until it is healthy.
+5. Open **Terminal**, choose the `gateway` container and make the first admin. This prints the password once:
 
    ```sh
    blood-gateway users create YOUR-NAME --role admin
    ```
 
-5. Open `https://ai.example.com/backstage/` and sign in.
+6. Open `https://ai.example.com/backstage/`, without the port, and sign in.
+
+Don't skip the domain. The one that Coolify makes up starts with `http://`, and passwords would travel in the clear. The port only tells Coolify where the container listens.
+
+The file is [`deploy/coolify/blood-gateway.yaml`](../deploy/coolify/blood-gateway.yaml). It isn't in Coolify's own list of services, and Coolify has no link that opens a file from another repository, so you paste it.
 
 Coolify makes the secret, `SERVICE_REALBASE64_32_SECRETKEY`, on the first save. It stays the same when you deploy again or change the template. A new service gets a new secret, so copy the old one from **Environment Variables** if you move the data.
 
