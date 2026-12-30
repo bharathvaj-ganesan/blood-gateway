@@ -27,6 +27,7 @@ Each file here records one decision: what the problem was, what was chosen, what
 | [0021](0021-panel-pictures-from-invented-use.md) | Pictures of the real panel, from invented use | Accepted |
 | [0022](0022-make-the-film-with-hyperframes.md) | Make the launch film with HyperFrames | Accepted |
 | [0023](0023-film-the-real-panel-with-a-script.md) | Film the real panel with a script | Accepted |
+| [0024](0024-build-the-image-from-source-on-distroless.md) | Build the container image from source, on Distroless with a shell | Accepted |
 
 0002 to 0011 were written on 2026-12-29 from the finished code. Their alternatives are the realistic other options, not notes from the time.
 

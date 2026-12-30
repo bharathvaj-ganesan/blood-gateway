@@ -1,0 +1,7 @@
+# Only what the build needs, so that no secret or database can end up in an image.
+*
+!LICENSE
+!package.blood
+!package.lock
+!src
+!tools/licenses

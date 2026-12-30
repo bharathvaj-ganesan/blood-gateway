@@ -1,0 +1,32 @@
+# documentation: https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md
+# slogan: A small AI gateway for OpenAI, Anthropic, Gemini and compatible APIs, with keys, limits and budgets for each person or app.
+# category: ai
+# tags: ai,llm,gateway,proxy,openai,anthropic,claude,gemini,openrouter,ollama,budget
+# logo: svgs/blood-gateway.svg
+# port: 8080
+
+# The panel stays closed until the first admin exists. Make that account in the terminal of the service
+#   blood-gateway users create YOUR-NAME --role admin
+services:
+  gateway:
+    image: ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0
+    environment:
+      - SERVICE_URL_GATEWAY_8080
+      - GATEWAY_SECRET_KEY=${SERVICE_REALBASE64_32_SECRETKEY} # Encrypts the provider keys. Made once and kept, so keep a copy with your backups
+      - GATEWAY_SIGNUPS=${GATEWAY_SIGNUPS:-off} # Write on to let people make their own account, as members
+      - GATEWAY_ADMIN_TOKEN=${GATEWAY_ADMIN_TOKEN} # Optional, opens the JSON API and the metrics to scripts
+      - OPENAI_API_KEY=${OPENAI_API_KEY} # Optional, an admin can also add provider keys in the panel
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY} # Optional
+      - GEMINI_API_KEY=${GEMINI_API_KEY} # Optional
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY} # Optional
+    volumes:
+      - blood-gateway-data:/data
+    stop_grace_period: 35s # Running streams get 20 seconds to finish
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+volumes:
+  blood-gateway-data:
