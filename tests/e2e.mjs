@@ -35,7 +35,8 @@ const mock = http.createServer((req, res) => {
     seen.push({ url: req.url, method: req.method, headers: req.headers, body, json });
     hits[model] = (hits[model] ?? 0) + 1;
     const send = (status, value, headers = {}) => { res.writeHead(status, { "content-type": "application/json", ...headers }); res.end(typeof value === "string" ? value : JSON.stringify(value)); };
-    if (model === "bad-key") return send(401, { error: { message: "Incorrect API key" } });
+    if (model === "bad-key") return send(401, { error: { message: "Incorrect API key provided: sk-proj-abc****wxyz" } });
+    if (model === "org-limit") return send(429, { error: { message: "Rate limit reached in organization org-Secret123456" } }, { "openai-organization": "acme-secret" });
     if (model === "limited") return send(429, { error: { message: "slow down" } }, { "retry-after": "30" });
     if (model === "down") return send(500, { error: { message: "oops" } });
     if (model === "flaky" && hits[model] % 2 === 1) return send(503, { error: { message: "try later" } });
@@ -70,7 +71,7 @@ const mock = http.createServer((req, res) => {
       ev("message_stop", {});
       return res.end();
     }
-    if (!json.stream) return send(200, { id: "x", object: "chat.completion", model: "real", choices: [{ index: 0, message: { role: "assistant", content: "Hello" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 4 } }, { "x-provider": "mock", "set-cookie": "a=b" });
+    if (!json.stream) return send(200, { id: "x", object: "chat.completion", model: "real", choices: [{ index: 0, message: { role: "assistant", content: "Hello" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 4 } }, { "x-provider": "mock", "set-cookie": "a=b", "openai-organization": "acme-secret" });
     res.writeHead(200, { "content-type": "text/event-stream" });
     if (model === "error-first" && hits[model] % 2 === 1) return res.end(`data: {"error":{"message":"overloaded"}}\n\n`);
     if (model === "endless" || model === "long") {
@@ -252,7 +253,11 @@ const tests = {
     assert.equal(r.status, 502);
     r = await post("/v1/chat/completions", ask("guarded/x"));
     assert.equal(r.status, 502);
-    assert.match((await r.json()).error.message, /private address/);
+    assert.match((await r.json()).error.message, /^could not connect to the provider$/);
+    // Why is for an admin, in the log.
+    const guarded = r.headers.get("x-gateway-request-id");
+    await rowOf(guarded);
+    assert.match(await (await panel("requests?id=" + guarded)).text(), /private address/);
     r = await post("/v1/chat/completions", ask("texty", { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA" } }] }] }));
     assert.equal(r.status, 400);
   },
@@ -324,6 +329,29 @@ const tests = {
     assert.ok(got > 1280 * 32768, `only ${got} bytes came`);
     assert.match(tail, /\[DONE\]\n\n\r\n0\r\n\r\n$/);
   },
+  async "idle connections stay open, whatever else is going on"() {
+    // Far more than the 4 workers. Closing one could lose the request a client is just sending.
+    const clients = await Promise.all(Array.from({ length: 40 }, () => new Promise((ok, no) => {
+      const c = { got: "", closed: false, s: net.connect(PORT, "127.0.0.1", () => ok(c)) };
+      c.s.on("data", d => { c.got += d; }); c.s.on("close", () => { c.closed = true; }); c.s.on("error", no);
+    })));
+    const answers = c => c.got.split("HTTP/1.1 200 OK").length - 1;
+    const body = JSON.stringify(ask("oai/ok", { stream: true }));
+    const head = `Host: x\r\nAuthorization: Bearer ${KEY}\r\n`;
+    try {
+      for (let round = 1; round <= 4; round++) {
+        // Streams end in a loop and other answers in a worker, and both leave the connection idle.
+        for (const [i, c] of clients.entries()) c.s.write(i % 2 ? `GET /v1/models HTTP/1.1\r\n${head}\r\n` : `POST /v1/chat/completions HTTP/1.1\r\n${head}Content-Length: ${body.length}\r\n\r\n${body}`);
+        await until(`the answers of round ${round}`, () => clients.every(c => c.closed || answers(c) === round));
+        await sleep(250);
+        assert.equal(clients.filter(c => c.closed).length, 0, `connections closed after round ${round}`);
+      }
+      assert.ok(!clients.some(c => /connection: close/i.test(c.got)));
+      // Two requests at once are answered one after the other.
+      clients[0].s.write(`GET /v1/models HTTP/1.1\r\n${head}\r\nGET /v1/models HTTP/1.1\r\n${head}\r\n`);
+      await until("both answers", () => answers(clients[0]) === 6);
+    } finally { for (const c of clients) c.s.destroy(); }
+  },
   async "connections beyond the limit are told to come back"() {
     const port = await freePort();
     const small = spawn(BIN, ["serve"], { env: { ...env, GATEWAY_ADDR: `127.0.0.1:${port}`, GATEWAY_CONNECTIONS: "3" }, stdio: "ignore" });
@@ -384,8 +412,10 @@ const tests = {
     r = await post("/oai/v1/chat/completions", ask("wrong"));
     assert.equal(r.status, 400);
     assert.equal((await r.json()).error.message, "no such parameter: foo");
+    // A 401 would make the client doubt its own key.
     r = await post("/oai3/v1/chat/completions", ask("bad-key"));
-    assert.equal(r.status, 401);
+    assert.equal(r.status, 502);
+    assert.match((await r.json()).error.message, /refused the gateway's API key/);
   },
   async "embeddings and token counts"() {
     const e = await (await post("/v1/embeddings", { model: "ant/x", input: "hi" })).json();
@@ -749,6 +779,59 @@ const tests = {
     });
     assert.throws(() => execFileSync(BIN, ["serve"], { env: { ...env, GATEWAY_SIGNUPS: "maybe" }, stdio: "pipe", timeout: 5000 }), e => /GATEWAY_SIGNUPS must be on or off/.test(e.stderr));
   },
+  async "strangers, clients and members learn nothing about the setup"() {
+    const secrets = /org-Secret|acme-secret|sk-proj|MOCK_KEY|UNSET_VAR|llm\.internal|127\.0\.0\.1:1\b|GATEWAY_|blood_gateway|Users page|argon2|\.db\b/;
+    // A name of a provider and any other get the same answer, whoever's library asks.
+    const shape = async (path, headers) => {
+      const r = await fetch(URL_ + path, { method: "POST", headers, body: "{}" });
+      const names = [...r.headers.keys()].filter(n => n !== "date").join();
+      return `${r.status} ${names} ${(await r.text()).replace(/"request_id":"[^"]*"/, "")}`;
+    };
+    for (const headers of [{}, { authorization: "Bearer bgw_nope_x" }, { "x-api-key": "nope", "anthropic-version": "2023-06-01" }]) {
+      const other = await shape("/no-such-provider/v1/x", headers);
+      assert.match(other, /^401 /);
+      for (const name of ["oai", "ant", "gem", "openai"]) for (const rest of ["v1/x", "v1/v1/x", "../x"]) assert.equal(await shape(`/${name}/${rest === "../x" ? "%2e%2e/x" : rest}`, headers), other, name);
+    }
+    for (const path of ["", "login", "signup", "status", "users", "api/keys", "metrics", "nothing"]) {
+      const text = await (await fetch(URL_ + "/backstage/" + path)).text();
+      assert.ok(!secrets.test(text), path + ": " + secrets.exec(text));
+    }
+    assert.equal(await (await fetch(URL_ + "/backstage/api/keys")).text(), await (await fetch(URL_ + "/backstage/metrics")).text());
+    await withAccounts("leaks.db", {}, async ({ base, port, send, get, signIn }) => {
+      const far = await (await get("login", { "x-forwarded-for": "203.0.113.9" })).text();
+      assert.ok(!secrets.test(far) && !/account|sign/i.test(far.replace(/class="[^"]*"/g, "").replace(/<title>.*?<\/title>/, "")), far);
+      const boss = { cookie: await signIn("boss") };
+      assert.equal((await send("users/save", { username: "anna", role: "member", password: "anna password" }, boss)).status, 303);
+      const id = /users\/edit\?id=(\w+)/.exec(await plain(await get("users", boss)))[1];
+      const setup = { providers: [provider("oai", "openai_compatible", "/v1"), ...["refused", "limited", "refused2", "limited2", "hidden"].map(n => provider(n, "openai_compatible", "/v1")), { name: "unset", kind: "openai_compatible", base_url: "https://x.example/v1", keys: ["env:UNSET_VAR"] }, { name: "far", kind: "openai_compatible", base_url: "https://llm.internal/v1", keys: ["env:MOCK_KEY"] }, { name: "shut", kind: "openai_compatible", base_url: "http://127.0.0.1:1/v1", keys: ["env:MOCK_KEY"], allow_private: true }], models: [{ name: "hers", provider: "oai", upstream_model: "ok" }, { name: "not-hers", provider: "hidden", upstream_model: "ok" }], auto_providers: false };
+      const revision = /name="revision" value="(\d+)"/.exec(await plain(await get("settings", boss)))[1];
+      assert.equal((await send("settings/text", { revision, config: JSON.stringify(setup) }, boss)).status, 303);
+      const make = async models => /<pre id="new-key">(bgw_[^<]+)</.exec(await plain(await send("keys/save", { name: "annas", owner: id, models }, boss)))[1];
+      const key = await make("hers, refused/*, limited/*, refused2/*, limited2/*, oai/*, unset/*, far/*, shut/*");
+      const call = (path, model, more = {}) => fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { authorization: "Bearer " + key }, body: JSON.stringify(ask(model, more)) });
+      for (const [path, model, status] of [["/v1/chat/completions", "refused/bad-key", 502], ["/v1/chat/completions", "refused/x", 503], ["/v1/chat/completions", "limited/org-limit", 429], ["/v1/chat/completions", "unset/x", 503], ["/v1/chat/completions", "far/x", 502], ["/v1/chat/completions", "shut/x", 502], ["/v1/chat/completions", "nothing", 404], ["/refused2/v1/chat/completions", "bad-key", 502], ["/limited2/v1/chat/completions", "org-limit", 429], ["/oai/v1/chat/completions", "ok", 200], ["/v1/chat/completions", "hers", 200]]) {
+        const r = await call(path, model);
+        const all = JSON.stringify([...r.headers]) + await r.text();
+        assert.equal(r.status, status, path + " " + model + all);
+        assert.ok(!secrets.test(all) && !all.includes("hidden") && !all.includes("not-hers"), path + " " + model + ": " + all);
+      }
+      const anna = { cookie: await signIn("anna") };
+      const log = await until("the log rows", async () => { const t = await plain(await get("requests", anna)); return t.includes("shut/x") && t.includes("far/x") && t.includes(">hers<") && t; });
+      const ids = [...new Set([...log.matchAll(/id=(\w{20})/g)].map(m => m[1]))];
+      assert.ok(ids.length >= 8);
+      for (const path of ["", "requests?q=UNSET_VAR", "requests?q=internal", "keys", "connect", ...ids.map(i => "requests?id=" + i)]) {
+        // What was typed into the search stands in its field again.
+        const text = (await plain(await get(path, anna))).replace(/<input type="search"[^>]*>/, "").replace(/(name="q"|q=)[^&"]*"?/g, "");
+        assert.ok(!secrets.test(text) && !text.includes("not-hers") && !text.includes("hidden/"), path + ": " + secrets.exec(text));
+      }
+      assert.match(await plain(await get("connect", anna)), /value="hers"/);
+      // An admin still finds out what went wrong.
+      const told = (await Promise.all(ids.map(async i => plain(await get("requests?id=" + i, boss))))).join("");
+      assert.match(told, /Incorrect API key provided/);
+      assert.match(told, /llm\.internal/);
+      assert.match(await plain(await get("providers", boss)), /UNSET_VAR/);
+    });
+  },
   async "accounts close a gateway that has no token"() {
     await withAccounts("open.db", { GATEWAY_ADMIN_TOKEN: "" }, async ({ base, send, get, signIn }) => {
       const api = () => fetch(base + "api/keys", { headers: { "x-requested-with": "blood-gateway" } });
@@ -759,8 +842,8 @@ const tests = {
       assert.equal((await send("signup", { username: "boss", password: "boss password" })).status, 303);
       assert.equal((await get("users")).status, 303);
       assert.equal((await send("keys/save", { name: "x" })).status, 401);
-      assert.equal((await api()).status, 403, "the JSON API is a way around the login");
-      assert.equal((await fetch(base + "metrics", { headers: { "x-requested-with": "blood-gateway" } })).status, 403);
+      assert.equal((await api()).status, 401, "the JSON API is a way around the login");
+      assert.equal((await fetch(base + "metrics", { headers: { "x-requested-with": "blood-gateway" } })).status, 401);
       assert.equal((await send("signup", { username: "evil", password: "evil password" })).status, 403);
       assert.equal((await get("users", { cookie: await signIn("boss") })).status, 200);
     }, false);

@@ -213,7 +213,7 @@ pub fn Live.failed(mut l: Live, d: Deployment, f: Failure, now: u64) {
     }
     if !(f.class is .BadRequest) && !(f.class is .ContextLength) && !(f.class is .ClientCanceled) {
         let i = l.last_errors.ensure_str(d.provider, "")
-        l.last_errors.with_value_mut(i) { mut e => e = f.message.clone() }
+        l.last_errors.with_value_mut(i) { mut e => e = f.told() }
     }
 }
 

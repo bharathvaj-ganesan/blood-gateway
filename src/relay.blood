@@ -276,9 +276,11 @@ priv fn whole_chat(mut call: Call, r: ChatRequest, d: Deployment, raw: [u8]) -> 
 
 // Passthrough
 
-priv const NOT_FORWARDED: [str; 11] = [
+priv const NOT_FORWARDED: [str; 14] = [
     "connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "set-cookie", "alt-svc",
     "proxy-authenticate", "upgrade", "trailer", "x-gateway-request-id",
+    // Whose account the gateway uses.
+    "openai-organization", "openai-project", "anthropic-organization-id",
 ]
 
 /// The provider's response headers that a client may see.

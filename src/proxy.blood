@@ -90,7 +90,7 @@ priv fn Flight.enter_route(mut f: Flight) -> bool {
     }
     let name = f.chain[f.route].name.clone()
     if f.usable.len() == 0 {
-        let none = fault(503, .Unavailable, "$name is not available: ${f.chain[f.route].problem}")
+        let none = fault(503, .Unavailable, "$name is not available at the moment")
         none.last_word = true
         f.last = .Some(none)
     } else if !any && f.last.is_none() {

@@ -124,6 +124,57 @@ pub struct Failure {
     pub last_word: bool = false,
 }
 
+/// What a client may read of it. Addresses, and what a provider says about the gateway's own
+/// account, are for an admin, who finds them with the failed tries of the request.
+pub fn Failure.told(f: Failure) -> str {
+    match f.class {
+        .Connect => "could not connect to the provider",
+        .UpstreamAuth => "the provider refused the gateway's API key",
+        _ => without_accounts(f.message),
+    }
+}
+
+/// How the keys, organizations and projects of providers begin.
+priv const ACCOUNT_MARKS: [str; 5] = ["sk-", "org-", "proj_", "AIza", "gsk_"]
+
+/// Cuts short every name of an account in a provider's words. Those often quote one, such as
+/// "Rate limit reached in organization org-...".
+pub fn without_accounts(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let inside = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if !inside {
+            for mark in ACCOUNT_MARKS {
+                if !stands_at(text, i, mark) { continue }
+                let end = i + mark.len()
+                while end < text.len() && is_name_byte(text.byte(end)) { end += 1 }
+                // Shorter ones are ordinary words, such as "org-wide".
+                if end - i >= mark.len() + 6 {
+                    out.push_str("$mark...")
+                    i = end
+                    break
+                }
+            }
+            if i >= text.len() { break }
+            c = text.byte(i)
+        }
+        out.push_byte(c)
+        inside = is_name_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn stands_at(text: str, at: u64, word: str) -> bool {
+    if at + word.len() > text.len() { return false }
+    for k in 0..word.len() { if text.byte(at + k) != word.byte(k) { return false } }
+    true
+}
+
+priv fn is_name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '*' }
+
 /// A client request this gateway refuses, with the reason to show.
 @derive(Eq, Show)
 pub struct BadRequest { pub message: str }

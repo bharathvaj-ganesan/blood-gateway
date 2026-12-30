@@ -127,10 +127,8 @@ priv fn message_page(title: str, message: str) -> html.Html { empty_card(title, 
 /// Why the panel is not served to this request at all. Whoever makes the first account is an admin,
 /// so until there is one, only this machine gets an answer, and nobody who comes through a proxy.
 priv fn panel_off(gw: Gateway, r: Request) -> Option<str> {
-    if gw.has_users() { return .None }
-    let passed_on = !r.header("x-forwarded-for").is_empty() || !r.header("forwarded").is_empty()
-    if !passed_on && open_side_refusal(gw, r).is_none() { return .None }
-    .Some("There is no account yet, and the first one can only be made on the machine of the gateway. Run there: blood_gateway users create NAME --role admin")
+    if gw.has_users() || from_here(gw, r) { return .None }
+    .Some("This gateway is not set up yet. Whoever runs it has to do that on its own machine.")
 }
 
 /// Whether a form was sent by one of the panel's own pages. Browsers say where a request comes

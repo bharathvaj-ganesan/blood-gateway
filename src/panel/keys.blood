@@ -144,7 +144,7 @@ priv fn key_from(gw: Gateway, form: Form, old: Option<ApiKey>) -> (ApiKey, str) 
 
 /// Shows a new key's full text, for the only time.
 priv fn new_key_page(gw: Gateway, r: Request, key: ApiKey, full: str) -> Answer {
-    let sample = Sample { base: base_url(gw, r), key: full.clone(), model: gw.example_model() }
+    let sample = Sample { base: base_url(gw, r), key: full.clone(), model: gw.example_model(Viewer { role: .Admin }) }
     let apps = html.each_indexed(recipes()) { a, i => html"<details class='fold app'><summary>${app_logo(a.0)}${a.1}</summary>${recipe_steps(a.0, "new$i", sample)}</details>" }
     shown("Key created", "/keys", html"""
         ${heading("Key created for ${key.name}", "Copy it now. The gateway keeps only a hash of it and cannot show it again.", button_link("Done", link("/keys", [])))}

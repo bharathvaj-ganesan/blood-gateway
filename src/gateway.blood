@@ -37,9 +37,10 @@ pub struct Gateway {
     pub rows: std.sync.Channel<RequestRow>,
     /// What waits for a worker.
     pub conns: std.sync.Channel<Work>,
-    /// Client connections open now: with a worker, with a loop, or waiting for one.
+    /// Client connections open now: with a worker, with a loop, on the porch, or waiting for one.
     pub open: std.sync.Atomic<u64>,
     pub loops: Vec<Loop>,
+    pub porch: Porch,
     /// Counts requests given to loops, to choose the next loop.
     pub turn: std.sync.Atomic<u64>,
     /// The certificates this machine trusts, once they are needed.
@@ -84,6 +85,7 @@ pub fn Gateway.new(move options: Options, move snapshot: Snapshot, move live: Li
         conns: std.sync.Channel.unbounded(),
         open: std.sync.Atomic.new(0),
         loops: move loops,
+        porch: Porch.new(),
         turn: std.sync.Atomic.new(0),
         roots: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<tls.TrustStore>>()),
         door: std.sync.Mutex.new(Door {}),
@@ -93,7 +95,7 @@ pub fn Gateway.new(move options: Options, move snapshot: Snapshot, move live: Li
 }
 
 pub fn Gateway.close(move gw: Gateway) needs { Io, std.sys.Fs } {
-    let Gateway { snapshot, live, prices, db, rows, conns, loops, roots, door, .. } = move gw
+    let Gateway { snapshot, live, prices, db, rows, conns, loops, porch, roots, door, .. } = move gw
     let _ = std.sync.Mutex.into_inner(move door)
     let _ = std.sync.Mutex.into_inner(move snapshot)
     let _ = std.sync.Mutex.into_inner(move live)
@@ -102,6 +104,7 @@ pub fn Gateway.close(move gw: Gateway) needs { Io, std.sys.Fs } {
     let _ = std.sync.Channel.into_vec(move rows)
     std.sync.Channel.close_drain(move conns) { move w => w.discard() }
     Vec.drain_with(move loops) { move l => l.drop() }
+    porch.drop()
     Vec.drain_with(std.sync.Mutex.into_inner(move roots)) { move r => std.sync.Shared.release(move r) }
 }
 

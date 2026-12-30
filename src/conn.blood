@@ -192,12 +192,11 @@ priv fn header_pairs(rx: [u8], lines: std.bytes.Span) -> Vec<(str, str)> {
     out
 }
 
-/// Waits up to `ns` for the first bytes of a next request. `None` means the client hung up.
-pub fn Conn.wait_idle(mut c: Conn, ns: u64) -> Option<bool> needs { Wire } {
-    if c.rx.len() > 0 { return .Some(true) }
-    let _ = c.wait(std.sys.Interest.of(.Readable), std.sys.Clock.now() + ns)
-    match c.pull() { .Some => .Some(true), .Nothing => .Some(false), .Gone => .None }
-}
+/// Whether a next request has begun to arrive, without waiting for one.
+pub fn Conn.look(mut c: Conn) -> Pull needs { std.sys.Net } { if c.rx.len() > 0 { .Some } else { c.pull() } }
+
+/// The socket, for a queue that watches it.
+pub fn Conn.socket(c: Conn) -> std.os.BorrowedFd { c.fd.borrow() }
 
 pub enum BodyResult { Whole { body: Vec<u8> }, TooLarge, Broken }
 

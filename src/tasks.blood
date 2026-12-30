@@ -26,15 +26,26 @@ priv fn looper(gw: Gateway, index: u64) needs { Io, std.sys.Stdio, std.sys.Proce
     } }
 }
 
+/// Runs the porch. Without it no connection could serve a second request.
+priv fn doorkeeper(gw: Gateway) needs { Io, std.sys.Stdio, std.sys.Process } {
+    try { run_porch(gw)? } catch { e => {
+        std.sys.Stdio.eprintln("watching idle connections failed: $e")
+        std.sys.Process.exit(1)
+    } }
+}
+
 /// Waits until every connection is closed, then ends the workers and the loops. Running requests
 /// need both until then. The keeper ends the process if this takes too long.
 priv fn wind_down(gw: Gateway) needs { std.sys.Clock } {
+    // Idle connections go at once.
+    gw.porch.wake()
     while gw.open.load(.Acquire) > 0 { std.sys.Clock.sleep(std.time.millis(20)) }
     std.sync.Channel.close(gw.conns)
     for i in 0..gw.loops.len_linear() {
         std.sync.Channel.close(gw.loops[i].inbox)
         gw.loops[i].wake()
     }
+    gw.porch.close()
 }
 
 /// Writes finished requests in batches, notices changes other processes made to the database, and
@@ -128,6 +139,7 @@ pub fn serve(gw: Gateway) needs { Io, std.sys.Fs, std.sys.Stdio, std.sys.Signals
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..gw.options.workers { tasks.push_linear(fork { worker(gw) }) }
         for i in 0..gw.loops.len_linear() { tasks.push_linear(fork { looper(gw, i) }) }
+        tasks.push_linear(fork { doorkeeper(gw) })
         tasks.push_linear(fork { price_keeper(gw) })
         defer Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
         defer wind_down(gw)
@@ -144,6 +156,8 @@ priv fn accept_loop(gw: Gateway, signals: std.sys.SignalWatcher) needs { Io, std
     let listener = std.sys.Net.listen(gw.options.addr, std.sys.ListenOptions { backlog: 512 })?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("listening on http://${gw.options.addr.text()}")
+    // Said here, because the panel tells strangers nothing about it.
+    if !gw.has_users() { std.sys.Stdio.eprintln("no account yet: open /backstage/ on this machine, or run: blood_gateway users create NAME --role admin") }
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?

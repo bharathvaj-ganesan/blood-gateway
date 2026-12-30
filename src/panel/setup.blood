@@ -27,8 +27,8 @@ pub fn Gateway.configured_names(gw: Gateway) -> Vec<str> {
 }
 
 /// Names to suggest while someone types a model.
-pub fn Gateway.suggested_names(gw: Gateway) -> Vec<str> {
-    let names = gw.model_names()
+pub fn Gateway.suggested_names(gw: Gateway, who: Viewer) -> Vec<str> {
+    let names = gw.names_for(who)
     names.truncate(600)
     names
 }

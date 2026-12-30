@@ -26,8 +26,8 @@ pub fn base_url(gw: Gateway, r: Request) -> str {
 }
 
 /// A model name that works here, for examples.
-pub fn Gateway.example_model(gw: Gateway) -> str {
-    let names = gw.model_names()
+pub fn Gateway.example_model(gw: Gateway, who: Viewer) -> str {
+    let names = gw.names_for(who)
     if names.is_empty() { "provider/model" } else { names[0].clone() }
 }
 
@@ -157,14 +157,14 @@ pub fn recipe_steps(app: str, id: str, x: Sample) -> html.Html {
 
 priv fn connect_page(gw: Gateway, r: Request, who: Viewer) -> Answer {
     let model = query_value(r.query, "model").trim()
-    if model.is_empty() { model = gw.example_model() }
+    if model.is_empty() { model = gw.example_model(who) }
     let app = query_value(r.query, "app")
     let known = recipes()
     if known.find_index({ a => a.0 == app }).is_none() { app = known[0].0.clone() }
     let cards = html.each(known) { a => html"<a href='${link("/connect", [("app", a.0.clone()), ("model", model.clone())])}' ${html.attr_if("aria-current", "true", a.0 == app)}>${app_logo(a.0)}<span>${a.1}<small>${a.2}</small></span></a>" }
     shown("Connect", "/connect", html"""
         ${heading("Connect", "Pick an app, then copy each step.", html"<form class='filters' method='get' action='/backstage/connect'>${hidden("app", app)}<input name='model' value='$model' list='models' aria-label='Model' placeholder='Model'><button>Use this model</button></form>")}
-        ${suggestions("models", gw.suggested_names())}<div class="apps">$cards</div>
+        ${suggestions("models", gw.suggested_names(who))}<div class="apps">$cards</div>
         <p>Put a key in place of <code>your-gateway-key</code>. ${if who.is_admin() { html"The gateway shows a key only when you <a href='/backstage/keys/edit'>create it</a>." } else { html"An admin gave it to you, or can make a new one." }}</p>
         ${recipe_steps(app, "step", Sample { base: base_url(gw, r), key: "your-gateway-key", model: model.clone() })}
         """)

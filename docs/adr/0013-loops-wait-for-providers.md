@@ -1,6 +1,6 @@
 # 0013. A few loops wait for providers, and workers do the rest
 
-- Status: Accepted
+- Status: Accepted, but idle connections are handled by 0016
 - Date: 2026-12-29
 
 ## Problem

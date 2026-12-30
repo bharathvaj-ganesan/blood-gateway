@@ -122,6 +122,16 @@ pub fn Gateway.keys_for(gw: Gateway, who: Viewer) -> Vec<ApiKey> {
     [k.clone() for k in gw.all_keys() if !who.id.is_empty() && k.owner == who.id]
 }
 
+/// The models someone may know about: all of them, or those one of their keys may use.
+pub fn Gateway.names_for(gw: Gateway, who: Viewer) -> Vec<str> {
+    let all = gw.model_names()
+    if who.is_admin() { return all }
+    let own = [k.clone() for k in gw.keys_for(who) if !k.revoked]
+    gw.snapshot.with { mut s =>
+        [n.clone() for n in all if own.find_index({ k => k.allows(s.config.same_model(n)) }).is_some()]
+    }
+}
+
 /// Leaves out what a member may not see: every request that was not made with a key of theirs.
 pub fn LogFilter.only_for(mut f: LogFilter, who: Viewer, own: Vec<ApiKey>) {
     if who.is_admin() { return }
