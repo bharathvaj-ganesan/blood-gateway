@@ -1,6 +1,6 @@
 # Licenses of other people's work
 
-blood-gateway is under the MIT License. The program also contains the work below, so every release archive carries these files.
+blood-gateway is under the MIT License. The program also contains the work below, so the container image carries these files, in `/usr/share/doc/blood-gateway`.
 
 | File | What it covers |
 |---|---|

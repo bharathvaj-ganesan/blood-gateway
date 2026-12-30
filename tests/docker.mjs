@@ -4,7 +4,7 @@
 // and removes them afterwards. The mock runs on this machine, which is also how a container reaches Ollama.
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -86,6 +86,11 @@ const steps = {
     assert.equal(program("id", "-u"), "65532");
     assert.match(program("cat", "/proc/1/status"), /^Uid:\t65532\t65532[\s\S]*^CapEff:\t0+$/m);
     assert.deepEqual(program("ls", "/data").split("\n").sort(), ["blood-gateway.db", "blood-gateway.db-shm", "blood-gateway.db-wal"]);
+  },
+  "it carries the licenses of everything in the program"() {
+    const at = "/usr/share/doc/blood-gateway/", files = ["LICENSE", ...readdirSync("tools/licenses").map(f => "tools/licenses/" + f)];
+    assert.ok(files.length > 5, "tools/licenses is nearly empty");
+    for (const f of files) assert.ok(run(["exec", "-T", "gateway", "cat", at + f.split("/").at(-1)]).equals(readFileSync(f)), f + " is not in the image as it is here");
   },
   async "nobody becomes the first admin through the port"() {
     assert.deepEqual(await (await get("/health")).json(), { status: "ok" });

@@ -4,7 +4,7 @@ This file lists what changes in each version of blood-gateway. The version numbe
 
 ## 0.1.0 (2026-12-30)
 
-The first version. blood-gateway is a small AI gateway for one person, a family or a small team: one program and one SQLite file. It runs on Macs with Apple silicon and macOS 15 or later, and on Linux with glibc 2.28 or later on x64 or arm64.
+The first version. blood-gateway is a small AI gateway for one person, a family or a small team: one program and one SQLite file. It comes as one Docker image for Linux, on x64 and arm64: `ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0`.
 
 ### Requests
 
@@ -32,14 +32,15 @@ The first version. blood-gateway is a small AI gateway for one person, a family 
 - When a provider refuses the gateway's own key, the client gets a 502, so that it doesn't doubt its own key. This also holds for a provider's own API under `/{provider}/`.
 - Without a key, nobody can find out which providers you have.
 
-### Containers
+### Running it
 
-- A container image for x64 and arm64 Linux, a Compose file and a template for Coolify. [How to use them](https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md).
+- One image for both platforms, a Compose file and a template for Coolify. [How to use them](https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md).
+- The gateway runs as a user without rights and keeps everything in one volume. A command in the container makes the first admin.
+- You can also build it from source, on Linux or a Mac.
 
 ### Know before you use it
 
 - It is written in [Blood](https://github.com/anomalyco/blood) 0.0.25, which is pre-alpha. Its cryptography and TLS haven't been audited, and it doesn't check whether a certificate was revoked.
-- Providers have to accept TLS 1.3. The gateway itself serves plain HTTP, on `127.0.0.1` unless you change that.
+- Providers have to accept TLS 1.3. The gateway itself serves plain HTTP, so put a proxy with TLS in front before you open it to a network.
 - A model without a price counts as $0, so budgets don't limit it.
 - Only one gateway may use a database. Rate limits start fresh after a restart; monthly spend doesn't.
-- Apple hasn't checked the program for Macs, so macOS blocks a copy that a browser downloaded.

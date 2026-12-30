@@ -1,48 +1,39 @@
-# 0018. A tag makes a draft release, with unsigned programs that run on older systems
+# 0018. Release only a Docker image, and let a tag make a draft release
 
 - Status: Accepted
 - Date: 2026-12-30
 
 ## Problem
 
-Until now, using the gateway meant installing Blood and clang and building it. People should be able to download a program that runs. That raises three questions: who may publish, which machines it has to run on, and whether Apple checks it.
+Until now, using the gateway meant installing Blood and clang and building it. People should be able to run it without them. That raises three questions: what a release contains, which machines it has to run on, and who may publish.
 
 ## Decision
 
-A pushed tag such as `v0.1.0` tests and builds an archive for each platform and makes a **draft** release. A person reads it and publishes it.
+A release is **one Docker image for Linux**, on x64 and arm64: `ghcr.io/bharathvaj-ganesan/blood-gateway`. The gateway is a server program that runs all day, and people run those in Docker, with Compose or with Coolify. [0024](0024-build-the-image-from-source-on-distroless.md) says how the image is made.
 
-- The version in `package.blood`, the constant in `src/main.blood`, what the built program reports, the changelog and the tag have to agree, or the build stops.
-- Actions are pinned by commit, and Blood by checksum. Only the job that makes the draft may write, and it runs nothing from the repository.
-- `tools/release.sh` is the whole build, so anyone can run it on their own machine. It publishes nothing.
+A pushed tag such as `v0.1.0` does two things:
 
-There are three platforms, and the script checks what each program needs:
+- `docker.yml` builds and tests the image on both platforms and publishes it.
+- `release.yml` makes a **draft** release on GitHub, with its section of the changelog and how to run the image. A person reads it and publishes it.
 
-| Platform | Needs | How |
-|---|---|---|
-| macOS arm64 | macOS 15 | The oldest that Blood 0.0.25 supports by default. Built and tested on it. It links only to the system's own library |
-| Linux x64 and arm64 | glibc 2.28 | Built and tested in AlmaLinux 8, because a program needs at least the glibc it was built with |
+The version in `package.blood`, the constant in `src/main.blood`, the changelog and the tag have to agree, or there is no draft. The image isn't published when the built program reports another version than the tag. `tools/release.sh` checks the files and writes the text, so anyone can see it before the tag. It publishes nothing.
 
-Linux programs are built with `BLOOD_CPU=generic`. Blood's own choice needs AVX2, or on ARM the instructions of 2016, which leaves out the Raspberry Pi 4 and many small home servers.
-
-The programs aren't signed by an Apple developer or notarised. The release notes say so, and say what to do when macOS blocks one.
+Actions in the release workflows are pinned by commit. Only the jobs that publish may write, and they run nothing from the repository. A release that exists already is left alone.
 
 ## Alternatives
 
-- **Publish without a draft.** One step less, but a mistake would reach everyone who runs the install line.
-- **Build on Ubuntu 24.04.** Simpler, but the program then needs glibc 2.38, which Debian 12 and Ubuntu 22.04 don't have.
-- **Link to musl, with no needs at all.** Blood can cross-compile this, but doesn't test it.
-- **Intel Macs.** Blood cross-compiles for them without a test of its own, and we have none either.
-- **A Developer ID and notarisation.** macOS would open a download without the detour. It is the best upgrade, and needs a paid account.
-- **A container image.** Useful on servers, and possible later from the same archives.
+- **Archives with the program, for Mac and Linux.** No Docker needed. But each platform needs its own build and tests, every release waits for macOS runners, and the Linux programs need a glibc that is new enough. A Mac program that Apple hasn't checked is blocked when a browser downloaded it, so we would either pay for a developer account or ask people to override a protection.
+- **An install script, run with one line.** It hides the choice of archive and makes updates easy. But it needs those archives, and people would run code from our website that changes without a release. It would also still leave starting the gateway at boot to them, which Docker does.
+- **Homebrew or a Linux package.** Familiar, but each covers only some of the machines and is one more thing to keep up to date.
+- **Publish the GitHub release without a draft.** One step less, but a mistake in the text would reach everyone who watches the repository.
 
 ## Consequences
 
-- Nobody needs Blood or clang to run the gateway.
-- Alpine and other systems with musl are left out, as are Intel Macs and Windows.
-- The generic build uses fewer of a newer processor's instructions. Blood's encryption still looks for them while it runs. The figures in the README are from a Mac, whose build is the same as before.
-- A program downloaded with a browser is blocked on a Mac until someone allows it. We are asking people to override a protection.
-- The checksum shows that a download arrived whole. It sits beside the archive, so whoever can replace one can replace both.
+- There is one thing to build, test and update, and nothing to sign.
+- People need Docker. Whoever doesn't want it builds from source, on Linux or a Mac.
+- On a Mac, Docker runs the Linux image in a virtual machine. That works for a try, but isn't what we release for.
+- The image is public minutes after the tag, before anyone has read the draft.
 
 ## Think again when
 
-There is an Apple developer account, Blood tests musl, or AlmaLinux 8 stops getting updates in 2029.
+Many people ask for the program without Docker, or it should run on computers that aren't servers.
