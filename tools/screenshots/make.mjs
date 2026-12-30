@@ -121,7 +121,7 @@ async function main() {
   // What to photograph: a file name, the page, and a word that must be on it.
   const shots = [
     ["overview", "?range=30d", "By model"],
-    ["requests", "requests?range=7d", "claude-code"],
+    ["requests", "requests?range=7d", "my-claude-code"],
     ["request", `requests?range=7d&id=${example}`, "Failed tries"],
     ["keys", "keys", "daughter-homework"],
     ["providers", "providers", "openrouter"],
