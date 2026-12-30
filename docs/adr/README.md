@@ -21,6 +21,8 @@ Each file here records one decision: what the problem was, what was chosen, what
 | [0015](0015-people-sign-in-with-accounts.md) | People sign in with accounts, as members or admins | Accepted |
 | [0016](0016-one-thread-watches-idle-connections.md) | One thread watches idle connections | Accepted |
 | [0017](0017-only-an-admin-sees-why.md) | Only an admin sees why a provider failed | Accepted |
+| [0018](0018-a-tag-makes-a-draft-release.md) | A tag makes a draft release, with unsigned programs that run on older systems | Accepted |
+| [0019](0019-install-with-one-line.md) | Install with one line, into the home folder | Accepted |
 | [0020](0020-a-static-site-in-docs.md) | A static site in `docs/`, with demos of its own | Accepted |
 | [0021](0021-panel-pictures-from-invented-use.md) | Pictures of the real panel, from invented use | Accepted |
 | [0022](0022-make-the-film-with-hyperframes.md) | Make the launch film with HyperFrames | Accepted |
