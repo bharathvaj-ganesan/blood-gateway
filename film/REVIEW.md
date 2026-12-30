@@ -18,11 +18,15 @@
 
 ## Looked at
 
-A frame every half second, eight frames across each of 18 cuts, and a sheet at 360 px. Fixed on the way: a dollar sign cut off at the edge, a panel shining through the closed door, a scene hidden behind the one it should follow, two empty frames after the bill, an amount on top of a caption, a table cut off on Mia's page, a red frame hidden under its picture, a refusal shown too briefly.
+A frame every half second, eight frames across each of 18 cuts, and a sheet at 360 px. Fixed on the way: a dollar sign cut off at the edge, a panel shining through the closed door, a scene hidden behind the one it should follow, two empty frames after the bill, an amount on top of a caption, a table cut off on the daughter's page, a red frame hidden under its picture, a refusal shown too briefly.
 
 ## Not checked
 
 Nobody has heard the sound: it was measured. The film was seen as frames, not at speed. The script was not run against a panel that differs from this repository's.
+
+## Later the same day: other names
+
+People are now named by relation, and accounts got other names. The panel was filmed again from a55ff9f, which has new app logos. Story, timing, sound and amounts are the same: each key kept its random numbers. Longer names needed three changes: a smaller caption in the budget scene, wider pages for the daughter's keys and for the revoke, and a key name typed a letter every two frames. Looked at again: a frame of every scene, and the scenes with names closely.
 
 ## Warnings kept
 

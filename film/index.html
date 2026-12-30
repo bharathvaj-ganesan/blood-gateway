@@ -46,7 +46,7 @@
       /* 8: a budget */
       #budget { background: var(--night); z-index: 10; }
       #budget .win { background: var(--night); box-shadow: 0 0 0 2px #322E2C; }
-      #budget-1, #budget-2 { left: 96px; font-size: 156px; } #budget-1 { top: 56px; } #budget-2 { top: 218px; }
+      #budget-1, #budget-2 { left: 96px; font-size: 125px; } #budget-1 { top: 88px; } #budget-2 { top: 226px; }
       #refused { left: 96px; top: 936px; font-size: 54px; color: #FF8D84; }
       /* 9 and 10: what it is, and its name */
       #end { background: var(--paper); z-index: 11; }
@@ -68,7 +68,7 @@
         <div class="line" id="same"><span>Everyone has the same key.</span></div>
         <div class="tag" data-tag="0"><i></i><b>Claude Code</b><code></code></div>
         <div class="tag" data-tag="1"><i></i><b>Codex</b><code></code></div>
-        <div class="tag" data-tag="2"><i></i><b>Mia</b><code></code></div>
+        <div class="tag" data-tag="2"><i></i><b>Daughter</b><code></code></div>
         <div class="tag" data-tag="3"><i></i><b>Dad</b><code></code></div>
         <div class="tag" data-tag="4"><i></i><b>Nightly script</b><code></code></div>
         <div class="line" id="behind-1"><span>Put it behind</span></div>
@@ -84,10 +84,11 @@
         <div class="line" id="own-2"><span>person and</span></div>
         <div class="line" id="own-3"><span>every tool</span></div>
         <div class="line" id="own-4"><span>its own.</span></div>
-        <div class="line" id="once"><span>This one is Mia’s.</span></div>
+        <div class="line" id="once"><span>Your daughter’s key.</span></div>
         <div class="win" id="providers-win"><div class="cam" id="providers-cam"><img data-shot="providers" src="shots/providers.png" alt="" /></div></div>
         <div class="win" id="key-win"><div class="cam" id="key-cam">
-          <img data-shot="key-0" src="shots/key-0.png" alt="" /><img data-shot="key-name-1" src="shots/key-name-1.png" alt="" /><img data-shot="key-name-2" src="shots/key-name-2.png" alt="" /><img data-shot="key-name-3" src="shots/key-name-3.png" alt="" />
+          <img data-shot="key-0" src="shots/key-0.png" alt="" />
+          <img data-shot="key-name-1" src="shots/key-name-1.png" alt="" /><img data-shot="key-name-2" src="shots/key-name-2.png" alt="" /><img data-shot="key-name-3" src="shots/key-name-3.png" alt="" /><img data-shot="key-name-4" src="shots/key-name-4.png" alt="" /><img data-shot="key-name-5" src="shots/key-name-5.png" alt="" /><img data-shot="key-name-6" src="shots/key-name-6.png" alt="" /><img data-shot="key-name-7" src="shots/key-name-7.png" alt="" /><img data-shot="key-name-8" src="shots/key-name-8.png" alt="" /><img data-shot="key-name-9" src="shots/key-name-9.png" alt="" /><img data-shot="key-name-10" src="shots/key-name-10.png" alt="" /><img data-shot="key-name-11" src="shots/key-name-11.png" alt="" /><img data-shot="key-name-12" src="shots/key-name-12.png" alt="" /><img data-shot="key-name-13" src="shots/key-name-13.png" alt="" /><img data-shot="key-name-14" src="shots/key-name-14.png" alt="" /><img data-shot="key-name-15" src="shots/key-name-15.png" alt="" /><img data-shot="key-name-16" src="shots/key-name-16.png" alt="" /><img data-shot="key-name-17" src="shots/key-name-17.png" alt="" />
           <img data-shot="key-owner" src="shots/key-owner.png" alt="" /><img data-shot="key-budget-1" src="shots/key-budget-1.png" alt="" /><img data-shot="key-budget-2" src="shots/key-budget-2.png" alt="" /><img data-shot="key-ready" src="shots/key-ready.png" alt="" /><img data-shot="key-made" src="shots/key-made.png" alt="" />
         <svg class="pointer" viewBox="0 0 20 28"><path d="M2 1 V22 L7.2 17.2 L10.6 25.4 L14.4 23.8 L11 15.8 H18 Z" fill="#1B1918" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg><div class="ring"></div></div></div>
       </div>
@@ -115,14 +116,14 @@
       </div>
 
       <div id="budget" class="scene on-dark">
-        <div class="line" id="budget-1"><span>Mia gets $10 a month.</span></div>
+        <div class="line" id="budget-1"><span>Your daughter gets $10 a month.</span></div>
         <div class="line" id="budget-2"><span>When it’s spent, it stops.</span></div>
-        <div class="win" id="budget-win"><div class="cam" id="budget-cam"><img data-shot="mia" src="shots/mia.png" alt="" /></div></div>
+        <div class="win" id="budget-win"><div class="cam" id="budget-cam"><img data-shot="daughter" src="shots/daughter.png" alt="" /></div></div>
         <div class="line mono" id="refused"><span></span></div>
       </div>
 
       <div id="end" class="scene">
-        <div class="guest" data-guest="0" data-layout-ignore>Claude Code</div><div class="guest" data-guest="1" data-layout-ignore>Codex</div><div class="guest" data-guest="2" data-layout-ignore>Mia</div><div class="guest" data-guest="3" data-layout-ignore>Dad</div>
+        <div class="guest" data-guest="0" data-layout-ignore>Claude Code</div><div class="guest" data-guest="1" data-layout-ignore>Codex</div><div class="guest" data-guest="2" data-layout-ignore>Daughter</div><div class="guest" data-guest="3" data-layout-ignore>Dad</div>
         <svg viewBox="0 0 1920 1080" data-layout-ignore><path class="drop" fill="#D2301C" d="M128 8C156 52 216 100 216 160A88 88 0 0 1 160 241.98V170A32 32 0 0 0 96 170V241.98A88 88 0 0 1 40 160C40 100 100 52 128 8Z"/></svg>
         <div class="line" id="end-1"><span>One binary.</span></div>
         <div class="line" id="end-2"><span>One SQLite file.</span></div>
