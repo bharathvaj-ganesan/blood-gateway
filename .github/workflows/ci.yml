@@ -30,3 +30,14 @@ jobs:
       - run: ./blood_gateway config check config.example.json
       - run: node tests/e2e.mjs ./blood_gateway
       - run: node tests/fuzz.mjs ./blood_gateway 15 1
+  # The installer, against made-up releases. Nothing comes from the internet.
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: tools/test-install.sh
