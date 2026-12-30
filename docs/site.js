@@ -108,9 +108,9 @@
   {
     const el = $("#hero-demo"), send = $(".send", el), out = $(".out", el), bar = $(".bar", el);
     const gw = new Gateway({
-      "claude-code": { budget: 40, spent: 31.2 * NANO, tokens: [21400, 640] },
-      "daughter-homework": { budget: 3, spent: 2.41 * NANO, tokens: [1900, 420], models: ["fast", "home"] },
-      "wife-tablet": { budget: 2, spent: 0.77 * NANO, tokens: [900, 310], models: ["fast"] },
+      "my-claude-code": { budget: 40, spent: 33.6 * NANO, tokens: [21400, 640] },
+      "daughter-homework": { budget: 3, spent: 0.23 * NANO, tokens: [1900, 420], models: ["fast", "home"] },
+      "wife-tablet": { budget: 2, spent: 0.83 * NANO, tokens: [900, 310], models: ["fast", "writer"] },
     });
     const who = $$("[name=who]", el), model = $$("[name=model]", el);
     const pick = (list, v) => { for (const x of list) x.checked = x.value === v; };
@@ -123,12 +123,12 @@
       budget();
     };
     const fire = () => { const r = gw.send(at(who), at(model)); show(r); return r; };
-    const rest = () => { gw.reset(); pick(who, "claude-code"); pick(model, "large"); fire(); };
+    const rest = () => { gw.reset(); pick(who, "my-claude-code"); pick(model, "large"); fire(); };
     send.addEventListener("click", () => { const r = fire(); tell(`${words(r)} ${usd(left(r.key))} left of the budget.`); });
     for (const x of who) x.addEventListener("change", budget);
     add("hero-demo", async r => {
       rest(); await r.wait(1200);
-      for (const [w, m] of [["daughter-homework", "fast"], ["daughter-homework", "large"], ["wife-tablet", "fast"], ["claude-code", "large"]]) {
+      for (const [w, m] of [["daughter-homework", "fast"], ["daughter-homework", "large"], ["wife-tablet", "fast"], ["my-claude-code", "large"]]) {
         pick(who, w); budget(); await r.wait(650);
         pick(model, m); await r.wait(650);
         await r.press(send, fire); await r.wait(2400);
@@ -153,10 +153,10 @@
   /* Revoke */
   {
     const el = $("#revoke"), [revoke, send] = $$("button", el), state = $(".state", el), log = $(".lines", el);
-    const gw = new Gateway({ "old-laptop": { budget: 5 }, "claude-code": { budget: 40 } });
+    const gw = new Gateway({ "old-laptop": { budget: 5 }, "my-claude-code": { budget: 40 } });
     const row = r => `<li>${status(r.status)} <span>${esc(r.key.name)}${r.status === 200 ? "" : `: ${esc(r.message)}`}</span></li>`;
     const mark = () => { const gone = !!gw.key("old-laptop").revoked; state.innerHTML = gone ? '<b class="no"><i aria-hidden="true">✕</i> revoked</b>' : '<b class="ok"><i aria-hidden="true">✓</i> active</b>'; revoke.textContent = gone ? "Start again" : "Revoke"; };
-    const fire = () => { const list = [gw.send("old-laptop", "fast"), gw.send("claude-code", "fast")]; log.innerHTML = list.map(row).join(""); return list; };
+    const fire = () => { const list = [gw.send("old-laptop", "fast"), gw.send("my-claude-code", "fast")]; log.innerHTML = list.map(row).join(""); return list; };
     const cut = () => { if (gw.key("old-laptop").revoked) { gw.reset(); log.innerHTML = ""; } else gw.key("old-laptop").revoked = true; mark(); };
     const rest = () => { gw.reset(); cut(); fire(); };
     revoke.addEventListener("click", () => { cut(); tell(gw.key("old-laptop").revoked ? "old-laptop is revoked" : "old-laptop is active"); });
@@ -235,8 +235,8 @@
   {
     const el = $("#log"), box = $("input", el), body = $("tbody", el), detail = $(".detail", el), sum = $(".sum", el);
     const ROWS = [
-      { when: "37 s", status: 200, model: "large", provider: "anthropic", key: "claude-code", app: "claude-code", in: 27605, out: 230, cost: 0.02, ms: 4100 },
-      { when: "1 min", status: 200, model: "fast", provider: "groq", key: "son-editor", app: "aider", in: 7885, out: 1055, cost: 0, ms: 4400, tried: "openai: 429 rate_limited" },
+      { when: "37 s", status: 200, model: "large", provider: "anthropic", key: "my-claude-code", app: "claude-code", in: 27605, out: 230, cost: 0.02, ms: 4100 },
+      { when: "1 min", status: 200, model: "fast", provider: "groq", key: "son-laptop", app: "aider", in: 7885, out: 1055, cost: 0, ms: 4400, tried: "openai: 429 rate_limited" },
       { when: "3 min", status: 429, model: "fast", provider: "", key: "daughter-homework", app: "open-webui", in: 0, out: 0, cost: 0, ms: 1, error: "requests per minute limit reached" },
       { when: "4 min", status: 200, model: "writer", provider: "anthropic", key: "wife-tablet", app: "open-webui", in: 578, out: 208, cost: 0.001618, ms: 1900 },
       { when: "7 min", status: 200, model: "fast", provider: "openai", key: "daughter-homework", app: "open-webui", in: 2961, out: 459, cost: 0.00071955, ms: 5400 },
@@ -249,7 +249,7 @@
       body.innerHTML = found.map(r => { const i = ROWS.indexOf(r); return `<tr${i === open ? ' class="on"' : ""}><td><button type="button" data-row="${i}" aria-pressed="${i === open}">${r.when} ago</button></td><td>${status(r.status)}</td><td>${r.model}</td><td>${r.key}</td><td>${usd(Math.round(r.cost * NANO))}</td></tr>`; }).join("") || '<tr><td colspan="5">No requests found</td></tr>';
       sum.textContent = `${found.length} of ${ROWS.length} requests`;
       const r = ROWS[open];
-      detail.innerHTML = [["App", r.app || "none given"], ["Provider", r.provider || "none asked"], ["Tokens", `${count(r.in)} in, ${count(r.out)} out`], ["Whole time", time(r.ms)], ...(r.tried ? [["Failed try", r.tried]] : []), ...(r.error ? [["Error", r.error]] : []), ["Prompt and answer", "never stored"]].map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("");
+      detail.innerHTML = [["Model", r.model], ["App", r.app || "none given"], ["Provider", r.provider || "none asked"], ["Tokens", `${count(r.in)} in, ${count(r.out)} out`], ["Whole time", time(r.ms)], ...(r.tried ? [["Failed try", r.tried]] : []), ...(r.error ? [["Error", r.error]] : []), ["Prompt and answer", "never stored"]].map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("");
       return found;
     };
     body.addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; open = +b.dataset.row; show(); $(`[data-row="${open}"]`, body).focus(); tell($$("div", detail).map(d => `${$("dt", d).textContent}: ${$("dd", d).textContent}`).join(". ")); });

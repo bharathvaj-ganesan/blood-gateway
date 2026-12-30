@@ -26,11 +26,11 @@ const JOINED = { karthik: 92, arjun: 91, kavya: 46, lakshmi: 38, meenakshi: 33 }
 
 // name, owner, options for `keys create`, days since it was made, share of the requests, model shares, apps
 export const KEYS = [
-  { name: "claude-code", user: "karthik", args: ["--budget", "40", "--rpm", "120"], age: 74, share: 34, models: { large: 7, fast: 2 }, apps: ["claude-code"], tokens: [21000, 620] },
-  { name: "son-editor", user: "arjun", args: ["--budget", "15", "--rpm", "60"], age: 61, share: 25, models: { fast: 5, large: 2, writer: 2 }, apps: ["cline", "aider"], tokens: [11500, 540] },
+  { name: "my-claude-code", user: "karthik", args: ["--budget", "40", "--rpm", "120"], age: 74, share: 34, models: { large: 7, fast: 2 }, apps: ["claude-code"], tokens: [21000, 620] },
+  { name: "son-laptop", user: "arjun", args: ["--budget", "15", "--rpm", "60"], age: 61, share: 25, models: { fast: 5, large: 2, writer: 2 }, apps: ["cline", "aider"], tokens: [11500, 540] },
   { name: "daughter-homework", user: "kavya", args: ["--budget", "3", "--rpm", "20", "--models", "fast,home"], age: 45, share: 17, models: { fast: 6, home: 2 }, apps: ["open-webui"], tokens: [1900, 420] },
-  { name: "wife-tablet", user: "lakshmi", args: ["--budget", "2", "--rpm", "10", "--models", "writer"], age: 38, share: 7, models: { writer: 1 }, apps: ["open-webui"], tokens: [900, 310] },
-  { name: "mother-phone", user: "meenakshi", args: ["--budget", "2", "--rpm", "10", "--models", "fast"], age: 33, share: 3, models: { fast: 1 }, apps: ["open-webui"], tokens: [700, 260] },
+  { name: "wife-tablet", user: "lakshmi", args: ["--budget", "2", "--rpm", "10", "--models", "fast,writer"], age: 38, share: 7, models: { writer: 3, fast: 1 }, apps: ["open-webui"], tokens: [900, 310] },
+  { name: "mom-phone", user: "meenakshi", args: ["--budget", "2", "--rpm", "10", "--models", "fast"], age: 33, share: 3, models: { fast: 1 }, apps: ["open-webui"], tokens: [700, 260] },
   { name: "photo-tags", user: "karthik", args: ["--rpm", "30", "--models", "home"], age: 35, share: 17, models: { home: 1 }, apps: [""], tokens: [1300, 60] },
   { name: "old-laptop", user: "arjun", args: ["--budget", "5"], age: 90, share: 0, models: {}, apps: [], tokens: [0, 0], revoked: true },
 ];
@@ -125,9 +125,9 @@ export function seed(file, ids, now = Date.now()) {
   // The newest rows, chosen so that the first page of the log shows what it can show.
   const by = name => KEYS.find(k => k.name === name);
   const lately = [
-    [11.2, "son-editor", "writer", 1], [9.7, "claude-code", "large", 1], [8.9, "photo-tags", "home", 1], [7.6, "daughter-homework", "fast", 1],
-    [6.1, "son-editor", "large", 1], [4.8, "wife-tablet", "writer", 1], [3.9, "daughter-homework", "fast", 0.04], [2.7, "claude-code", "large", 1],
-    [1.8, "son-editor", "fast", 0.01], [0.6, "claude-code", "large", 1],
+    [11.2, "son-laptop", "writer", 1], [9.7, "my-claude-code", "large", 1], [8.9, "photo-tags", "home", 1], [7.6, "daughter-homework", "fast", 1],
+    [6.1, "son-laptop", "large", 1], [4.8, "wife-tablet", "writer", 1], [3.9, "daughter-homework", "fast", 0.04], [2.7, "my-claude-code", "large", 1],
+    [1.8, "son-laptop", "fast", 0.01], [0.6, "my-claude-code", "large", 1],
   ];
   let example = "";
   for (const [minutes, name, route, luck] of lately) { const id = write(now - minutes * 60_000, by(name), { route, luck }); if (luck === 0.01) example = id; }

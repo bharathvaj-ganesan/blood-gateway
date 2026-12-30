@@ -166,7 +166,7 @@ b.ok, b.no { font-weight: 600; white-space: nowrap; } b i { font-style: normal; 
 .flow li { padding: 10px 0 0; }
 .flow small { display: block; font-size: 15px; color: var(--soft); }
 .flow code { font-size: 14.5px; overflow-wrap: anywhere; }
-.f.x .stage { height: 532px; }
+.f.x .stage { height: 592px; }
 .f.x .gw { max-width: 1040px; }
 .search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; align-items: center; }
 .search input { width: 100%; min-height: 46px; padding: 0 14px; border-radius: 10px; border: 1.5px solid #8b827c; background: none; font: 400 16px/1 var(--mono); }
@@ -364,6 +364,10 @@ details p { padding: 0 40px 22px 0; max-width: 42em; color: var(--soft); }
   .play span { min-height: 44px; padding: 0 16px 0 12px; font-size: 16px; border-radius: 12px; }
   .end .wrap { grid-template-columns: minmax(0, 1fr); }
   details p { padding-right: 0; }
+}
+@media (max-width: 350px) {
+  /* The model is still in the details below the table. */
+  .logs th:nth-child(3), .logs td:nth-child(3) { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
