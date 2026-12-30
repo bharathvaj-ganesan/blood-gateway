@@ -12,6 +12,7 @@ import { HABITS, PEOPLE, PROVIDER_KEYS, openHousehold, password } from "./househ
 
 const film = join(dirname(fileURLToPath(import.meta.url)), ".."), shots = join(film, "shots");
 const binary = resolve(process.argv[2] ?? join(film, "../blood_gateway"));
+const DAUGHTER = "daughter-homework"; // the key that is made on film
 const facts = { shots: {}, answers: {} };
 
 mkdirSync(shots, { recursive: true });
@@ -46,116 +47,116 @@ try {
     await who.click('$("button", "Sign in")', true);
   };
 
-  // Before the film: Sam sets the gateway up, in the panel.
-  const sam = await chrome.person();
-  await sam.open(panel + "/");
-  await fill(sam, "username", "sam");
-  await fill(sam, "password", password("sam"));
-  await sam.click('$("button", "Create account")', true);
+  // Before the film: Karthik sets the gateway up, in the panel.
+  const karthik = await chrome.person();
+  await karthik.open(panel + "/");
+  await fill(karthik, "username", "karthik");
+  await fill(karthik, "password", password("karthik"));
+  await karthik.click('$("button", "Create account")', true);
   for (const [name, key] of Object.entries(PROVIDER_KEYS)) {
-    await sam.open(`${panel}/providers/edit?name=${name}`);
-    await fill(sam, "api_key", key);
-    await sam.click('$("form.card button", "Save")', true);
+    await karthik.open(`${panel}/providers/edit?name=${name}`);
+    await fill(karthik, "api_key", key);
+    await karthik.click('$("form.card button", "Save")', true);
   }
   // The local model is the mock.
-  await sam.open(panel + "/providers/edit");
-  await fill(sam, "name", "local");
-  await fill(sam, "base_url", home.localModel);
-  await sam.run(`${field("allow_private")}.click();`);
-  await sam.run('for (const d of document.querySelectorAll("form.card details")) d.open = true;');
-  await sam.click('$("form.card button", "Save")', true);
+  await karthik.open(panel + "/providers/edit");
+  await fill(karthik, "name", "local");
+  await fill(karthik, "base_url", home.localModel);
+  await karthik.run(`${field("allow_private")}.click();`);
+  await karthik.run('for (const d of document.querySelectorAll("form.card details")) d.open = true;');
+  await karthik.click('$("form.card button", "Save")', true);
   for (const [name, role] of Object.entries(PEOPLE)) {
-    if (name === "sam") continue;
-    await sam.open(panel + "/users/edit");
-    await fill(sam, "username", name);
-    await fill(sam, "password", password(name));
-    await sam.run(`${field("role")}.value = ${JSON.stringify(role)};`);
-    await sam.click('$("form.card button", "Add user")', true);
+    if (name === "karthik") continue;
+    await karthik.open(panel + "/users/edit");
+    await fill(karthik, "username", name);
+    await fill(karthik, "password", password(name));
+    await karthik.run(`${field("role")}.value = ${JSON.stringify(role)};`);
+    await karthik.click('$("form.card button", "Add user")', true);
   }
 
-  await sam.size(1200, 760);
-  await sam.open(panel + "/providers");
-  await sam.away();
-  await keep(sam, "providers", { title: '$("h1")', table: '$("main table")', openai: row("openai"), anthropic: row("anthropic"), openaiKey: `[...${row("openai")}.cells].find(c => c.textContent.includes("7Q2f"))`, anthropicKey: `[...${row("anthropic")}.cells].find(c => c.textContent.includes("xK9d"))` });
+  await karthik.size(1200, 760);
+  await karthik.open(panel + "/providers");
+  await karthik.away();
+  await keep(karthik, "providers", { title: '$("h1")', table: '$("main table")', openai: row("openai"), anthropic: row("anthropic"), openaiKey: `[...${row("openai")}.cells].find(c => c.textContent.includes("7Q2f"))`, anthropicKey: `[...${row("anthropic")}.cells].find(c => c.textContent.includes("xK9d"))` });
 
-  // A key for each tool and person. Mia's is the one the film watches.
+  // A key for each tool and person. The daughter's is the one the film watches.
   const keys = {};
-  const madeKey = () => sam.run("return /bgw_\\w+/.exec(document.querySelector('main').textContent)[0];");
+  const madeKey = () => karthik.run("return /bgw_\\w+/.exec(document.querySelector('main').textContent)[0];");
   for (const name of Object.keys(HABITS)) {
-    if (name === "mia") continue;
-    await sam.open(panel + "/keys/edit");
-    await fill(sam, "name", name);
-    await choose(sam, "owner", HABITS[name].person);
-    await sam.click('$("form.card button", "Create key")', true);
+    if (name === DAUGHTER) continue;
+    await karthik.open(panel + "/keys/edit");
+    await fill(karthik, "name", name);
+    await choose(karthik, "owner", HABITS[name].person);
+    await karthik.click('$("form.card button", "Create key")', true);
     keys[name] = await madeKey();
   }
-  await sam.size(800, 1000);
-  await sam.open(panel + "/keys/edit");
-  await sam.away();
+  await karthik.size(800, 1000);
+  await karthik.open(panel + "/keys/edit");
+  await karthik.away();
   const form = { title: '$("h1")', card: '$("form.card")', name: field("name"), owner: field("owner"), budget: field("budget"), create: '$("form.card button", "Create key")' };
-  await sam.run(`${field("name")}.focus();`);
-  await keep(sam, "key-0", form);
-  for (const [i, letter] of [..."mia"].entries()) { await sam.type(letter); await keep(sam, `key-name-${i + 1}`, form); }
-  await choose(sam, "owner", "mia");
-  await sam.run(`${field("owner")}.focus();`);
-  await keep(sam, "key-owner", form);
-  await sam.run(`${field("budget")}.focus();`);
-  for (const [i, digit] of [..."10"].entries()) { await sam.type(digit); await keep(sam, `key-budget-${i + 1}`, form); }
-  await sam.hover(form.create);
-  await keep(sam, "key-ready", form);
-  await sam.click(form.create, true);
-  await sam.away();
-  keys.mia = await madeKey();
-  await keep(sam, "key-made", { title: '$("h1")', about: '$(".heading p")', key: '$(".snippet")', text: '$(".snippet pre")' });
+  await karthik.run(`${field("name")}.focus();`);
+  await keep(karthik, "key-0", form);
+  for (const [i, letter] of [...DAUGHTER].entries()) { await karthik.type(letter); await keep(karthik, `key-name-${i + 1}`, form); }
+  await choose(karthik, "owner", HABITS[DAUGHTER].person);
+  await karthik.run(`${field("owner")}.focus();`);
+  await keep(karthik, "key-owner", form);
+  await karthik.run(`${field("budget")}.focus();`);
+  for (const [i, digit] of [..."10"].entries()) { await karthik.type(digit); await keep(karthik, `key-budget-${i + 1}`, form); }
+  await karthik.hover(form.create);
+  await keep(karthik, "key-ready", form);
+  await karthik.click(form.create, true);
+  await karthik.away();
+  keys[DAUGHTER] = await madeKey();
+  await keep(karthik, "key-made", { title: '$("h1")', about: '$(".heading p")', key: '$(".snippet")', text: '$(".snippet pre")' });
 
-  await sam.size(900, 1060);
+  await karthik.size(900, 1060);
   const apps = { title: '$("h1")', grid: '$(".apps")', claude: '$(".apps a", "Claude Code")', codex: '$(".apps a", "Codex")' };
-  await sam.open(panel + "/connect?app=codex&model=anthropic/claude-sonnet-4-5");
-  await sam.hover(apps.claude);
-  await keep(sam, "connect-apps", apps);
-  await sam.click(apps.claude, true);
-  await keep(sam, "connect-claude", { ...apps, snippet: '$(".snippet", "ANTHROPIC_BASE_URL")' });
+  await karthik.open(panel + "/connect?app=codex&model=anthropic/claude-sonnet-4-5");
+  await karthik.hover(apps.claude);
+  await keep(karthik, "connect-apps", apps);
+  await karthik.click(apps.claude, true);
+  await keep(karthik, "connect-claude", { ...apps, snippet: '$(".snippet", "ANTHROPIC_BASE_URL")' });
 
   // A month goes by. The gateway was restarted for that, which signs everybody out.
   const spent = await home.aMonthLater();
-  await signIn(sam, "sam");
-  await sam.size(864, 1000);
-  await sam.open(panel + "/?range=30d&show=cost&by=key");
-  await sam.away();
-  await keep(sam, "overview", { title: '$("h1")', tiles: '$(".tiles")', cost: '$(".tile", "Cost")', chart: '$(".chart")', by: '$(".block")', table: '$(".block table")', ...Object.fromEntries(Object.keys(HABITS).map((k) => [k, row(k)])), costs: '$(".block thead th", "Cost")' });
-  facts.total = await sam.run('return $(".tile", "Cost").querySelector("strong").textContent;');
-  facts.table = await sam.run('return [...document.querySelectorAll(".block tbody tr")].map(r => [...r.cells].map(c => c.textContent.trim()));');
+  await signIn(karthik, "karthik");
+  await karthik.size(864, 1000);
+  await karthik.open(panel + "/?range=30d&show=cost&by=key");
+  await karthik.away();
+  await keep(karthik, "overview", { title: '$("h1")', tiles: '$(".tiles")', cost: '$(".tile", "Cost")', chart: '$(".chart")', by: '$(".block")', table: '$(".block table")', ...Object.fromEntries(Object.keys(HABITS).map((k) => [k, row(k)])), costs: '$(".block thead th", "Cost")' });
+  facts.total = await karthik.run('return $(".tile", "Cost").querySelector("strong").textContent;');
+  facts.table = await karthik.run('return [...document.querySelectorAll(".block tbody tr")].map(r => [...r.cells].map(c => c.textContent.trim()));');
   const biggest = facts.table.toSorted((a, b) => Number(b[5].slice(1)) - Number(a[5].slice(1)))[0];
   need(biggest[0] === "nightly-script", "the film says the script spent the most, but it was " + biggest[0]);
   facts.biggest = biggest[5];
   const sum = Object.values(spent).reduce((a, b) => a + b, 0);
   need(Math.abs(Number(facts.total.slice(1)) - sum / 1e9) < 0.011, `the panel says ${facts.total}, the log says ${sum / 1e9}`);
 
-  // Mia signs in on her own computer, which is set to dark.
-  facts.answers.mia = await home.ask(keys.mia);
-  need(facts.answers.mia.status === 429 && /budget/.test(facts.answers.mia.message), "Mia's budget should be used up");
-  const mia = await chrome.person({ dark: true });
-  await mia.size(860, 420);
-  await signIn(mia, "mia");
-  await mia.open(panel + "/keys");
-  await mia.away();
-  await keep(mia, "mia", { title: '$("h1")', me: '$(".me a")', row: row("mia"), state: `$(".pill", "budget")`, spent: `[...${row("mia")}.cells].find(c => c.querySelector(".bar"))` });
+  // The daughter signs in on her own computer, which is set to dark.
+  facts.answers.daughter = await home.ask(keys[DAUGHTER]);
+  need(facts.answers.daughter.status === 429 && /budget/.test(facts.answers.daughter.message), "the daughter's budget should be used up");
+  const daughter = await chrome.person({ dark: true });
+  await daughter.size(930, 420);
+  await signIn(daughter, HABITS[DAUGHTER].person);
+  await daughter.open(panel + "/keys");
+  await daughter.away();
+  await keep(daughter, "daughter", { title: '$("h1")', me: '$(".me a")', row: row(DAUGHTER), state: `$(".pill", "budget")`, spent: `[...${row(DAUGHTER)}.cells].find(c => c.querySelector(".bar"))` });
 
   // The script is found and stopped, and the others go on.
   need((await home.ask(keys["nightly-script"])).status === 200, "the script's key should work before it is revoked");
-  await sam.size(1240, 760);
-  await sam.open(panel + "/keys");
+  await karthik.size(1330, 760);
+  await karthik.open(panel + "/keys");
   // Its row, wherever it is in the table, with room below it for the question.
   const script = { title: '$("h1")', table: '$("main table")', row: row("nightly-script"), name: `${row("nightly-script")}.cells[0]`, revoke: `${row("nightly-script")}.querySelector("summary")`, claude: row("claude-code") };
-  await sam.hover(script.revoke);
-  await keep(sam, "keys", script);
-  await sam.click(script.revoke);
+  await karthik.hover(script.revoke);
+  await keep(karthik, "keys", script);
+  await karthik.click(script.revoke);
   const sure = `${row("nightly-script")}.querySelector("details form button")`;
-  await sam.hover(sure);
-  await keep(sam, "keys-sure", { ...script, sure });
-  await sam.click(sure, true);
-  await sam.away();
-  await keep(sam, "keys-done", { title: script.title, table: script.table, notice: '$(".notice")', row: script.row, name: script.name, claude: script.claude, state: `${row("nightly-script")}.querySelector(".pill")` });
+  await karthik.hover(sure);
+  await keep(karthik, "keys-sure", { ...script, sure });
+  await karthik.click(sure, true);
+  await karthik.away();
+  await keep(karthik, "keys-done", { title: script.title, table: script.table, notice: '$(".notice")', row: script.row, name: script.name, claude: script.claude, state: `${row("nightly-script")}.querySelector(".pill")` });
   facts.answers.script = await home.ask(keys["nightly-script"]);
   facts.answers.claude = await home.ask(keys["claude-code"]);
   need(facts.answers.script.status === 401 && /revoked/.test(facts.answers.script.message), "the script should be refused");

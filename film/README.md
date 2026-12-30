@@ -28,7 +28,7 @@ To try things out: `./build.sh` once, then `npx hyperframes@0.10.81 preview .bui
 
 ## The invented household
 
-`tools/household.mjs` starts the gateway with a new database in a temporary folder, a secret made for the occasion, a free port near 8787 (never 8080) and no variables from your shell. The only provider it calls is a mock on the same machine. The people (sam, mia, dad), the provider keys and the requests are made up; the 30 days of requests are written into the database, and the panel does all the sums. The folder is deleted at the end, so the `bgw_` key in the film opens nothing.
+`tools/household.mjs` starts the gateway with a new database in a temporary folder, a secret made for the occasion, a free port near 8787 (never 8080) and no variables from your shell. The only provider it calls is a mock on the same machine. The people (karthik, lakshmi, kavya, arjun), the provider keys and the requests are made up; the 30 days of requests are written into the database, and the panel does all the sums. The folder is deleted at the end, so the `bgw_` key in the film opens nothing.
 
 `tools/capture.mjs` finds buttons and fields by what they say or by their form name, and writes down where they are. The film's camera and pointer aim at those places, so a panel with another layout still works. If a label is renamed, the script stops and names it. It also stops if the script isn't the biggest spender, or if a key isn't refused when it should be.
 

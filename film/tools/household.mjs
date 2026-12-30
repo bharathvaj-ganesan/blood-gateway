@@ -12,17 +12,18 @@ import { sleep } from "./chrome.mjs";
 
 // Nobody's keys: they only have to look like keys, and end in something to recognise.
 export const PROVIDER_KEYS = { openai: "sk-invented-for-the-film-not-a-key-7Q2f", anthropic: "sk-ant-invented-for-the-film-not-a-key-xK9d" };
-export const PEOPLE = { sam: "admin", mia: "member", dad: "member" };
+export const PEOPLE = { karthik: "admin", lakshmi: "member", kavya: "member", arjun: "member" };
 export const password = (name) => `${name} is invented`;
 
-// What each key did in 30 days. Prices are dollars for a million tokens; the cost is worked out from them.
+// What each key did in 30 days, and whose it is: Karthik is Dad, Kavya the daughter. `dice` picks the random
+// numbers, so that a key can be renamed without changing what it spent. An uneven key has busy and quiet days. Prices are dollars for a million tokens; the cost is worked out from them.
 const PRICE = { "anthropic/claude-sonnet-4-5": [3, 15], "anthropic/claude-haiku-4-5": [1, 5], "openai/gpt-5-mini": [0.25, 2] };
 export const HABITS = {
-  "claude-code": { person: "sam", model: "anthropic/claude-sonnet-4-5", app: "claude-code", aDay: 13, hours: [8, 12], input: 5200, output: 480 },
-  codex: { person: "sam", model: "openai/gpt-5-mini", app: "codex", aDay: 7, hours: [7, 12], input: 14000, output: 1500 },
-  mia: { person: "mia", model: "anthropic/claude-sonnet-4-5", app: "openai-node", aDay: 9, hours: [5, 11], input: 7600, output: 900, total: 10_000_000_000 },
-  dad: { person: "dad", model: "anthropic/claude-haiku-4-5", app: "openai-python", aDay: 3, hours: [4, 10], input: 1800, output: 700 },
-  "nightly-script": { person: "sam", model: "anthropic/claude-sonnet-4-5", app: "python", aDay: 24, hours: [2, 3], input: 8200, output: 620 },
+  "claude-code": { person: "karthik", dice: 11, uneven: true, model: "anthropic/claude-sonnet-4-5", app: "claude-code", aDay: 13, hours: [8, 12], input: 5200, output: 480 },
+  codex: { person: "karthik", dice: 5, uneven: true, model: "openai/gpt-5-mini", app: "codex", aDay: 7, hours: [7, 12], input: 14000, output: 1500 },
+  "daughter-homework": { person: "kavya", dice: 3, model: "anthropic/claude-sonnet-4-5", app: "openai-node", aDay: 9, hours: [5, 11], input: 7600, output: 900, total: 10_000_000_000 },
+  "dad-tablet": { person: "karthik", dice: 3, model: "anthropic/claude-haiku-4-5", app: "openai-python", aDay: 3, hours: [4, 10], input: 1800, output: 700 },
+  "nightly-script": { person: "karthik", dice: 14, model: "anthropic/claude-sonnet-4-5", app: "python", aDay: 24, hours: [2, 3], input: 8200, output: 620 },
 };
 const DAY = 86_400_000;
 
@@ -85,9 +86,9 @@ export async function openHousehold(binary) {
       let n = 0;
       sql.exec("BEGIN");
       for (const [name, h] of Object.entries(HABITS)) {
-        const roll = dice(name.length * 7919 + h.input), [pin, pout] = PRICE[h.model], rows = [];
+        const roll = dice(h.dice * 7919 + h.input), [pin, pout] = PRICE[h.model], rows = [];
         for (let day = 29; day >= 0; day--) {
-          const count = Math.round(h.aDay * (h.person === "sam" && name !== "nightly-script" ? 0.5 + roll() : 0.8 + 0.4 * roll()));
+          const count = Math.round(h.aDay * (h.uneven ? 0.5 + roll() : 0.8 + 0.4 * roll()));
           for (let i = 0; i < count; i++) {
             const at = today - day * DAY + (h.hours[0] + roll() * (h.hours[1] - h.hours[0])) * 3_600_000;
             const input = Math.round(h.input * (0.5 + roll())), output = Math.round(h.output * (0.5 + roll()));

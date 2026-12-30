@@ -7,7 +7,7 @@ Device: one shape. The doorway in the logo is also the shape of a key's tag, and
 A bill for AI comes in, and nobody can say whose it is, because everybody uses the same key. The key goes behind a gateway, and each person and tool gets their own. A month later the panel has the answer: a script that somebody forgot. Its key is revoked, and nobody else notices.
 
 - First two seconds: "$41.87" and "Who spent it?", as large as they fit.
-- Beats: bill → one key for five → behind a gateway → provider keys → Mia's own key → tools → who spent it → revoke → budget → one binary → name.
+- Beats: bill → one key for five → behind a gateway → provider keys → the daughter's own key → tools → who spent it → revoke → budget → one binary → name.
 - Sound: the music is heard through a closed door until the gateway opens. It stops when the key is revoked.
 
 Picked because it is the reason in the README, told in its order: a key each, so you can see who uses what and what it costs, set a budget, or revoke it. The panel answers the question itself, so it has to be on screen. It also works without sound.

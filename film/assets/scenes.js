@@ -65,13 +65,14 @@
   tl.fromTo("#providers-win", { y: 760 }, { y: 0, duration: 0.55, ease: "expo.out" }, at(15));
   tl.to("#providers-win", { y: 800, duration: 0.4, ease: "power3.in" }, at(21) - 0.25);
 
-  // 21-32  A key for Mia.
+  // 21-32  A key for the daughter.
   const form = [840, 96, 1180, 984], made = [96, 400, 1728, 520];
   place("#key-win", form);
   tl.set("#key-win", { visibility: "inherit" }, at(20.8));
   tl.fromTo("#key-win", { x: 1150 }, { x: 0, duration: 0.55, ease: "expo.out" }, at(20.8));
   ["#own-1", "#own-2", "#own-3", "#own-4"].forEach((l, i) => say(l, 21.2 + i * 0.35, 29));
-  show("#key-cam", [[0, "key-0"], [22.5, "key-name-1"], [22.75, "key-name-2"], [23, "key-name-3"], [24.5, "key-owner"], [26, "key-budget-1"], [26.25, "key-budget-2"], [27.8, "key-ready"], [29, "key-made"]]);
+  const typed = Array.from({ length: 17 }, (_, i) => [22.5 + i / 18, `key-name-${i + 1}`]); // a letter every two frames
+  show("#key-cam", [[0, "key-0"], ...typed, [24.5, "key-owner"], [26, "key-budget-1"], [26.25, "key-budget-2"], [27.8, "key-ready"], [29, "key-made"]]);
   const near = (box, to) => look(form, "key-0", [28, ...FACTS.shots["key-0"].boxes[box].slice(1, 2), 420, FACTS.shots["key-0"].boxes[box][3]], 2.55, [0.47, to]);
   tl.set("#key-cam", near("name", 0.36), 0);
   tl.to("#key-cam", { ...near("owner", 0.42), duration: 0.6, ease: "power3.inOut" }, at(23.5));
@@ -153,15 +154,15 @@
   during("#budget", 57, 65);
   tl.fromTo("#budget", { y: -1090 }, { y: 0, duration: 0.4, ease: "power3.in" }, at(58) - 0.4);
   tl.to("#budget", { y: -26, duration: 0.09, ease: "power2.out", yoyo: true, repeat: 1 }, at(58));
-  const mia = [96, 420, 1728, 470];
-  place("#budget-win", mia);
+  const hers = [96, 420, 1728, 470];
+  place("#budget-win", hers);
   say("#budget-1", 58.2); say("#budget-2", 59.8);
-  show("#budget-cam", [[0, "mia"]]);
-  const own = FACTS.shots.mia.boxes;
-  tl.set("#budget-cam", look(mia, "mia", [0, own.title[1], FACTS.shots.mia.size[0], own.row[1] + own.row[3] - own.title[1]], 2.1, [0.5, 0.5]), 0);
+  show("#budget-cam", [[0, "daughter"]]);
+  const own = FACTS.shots.daughter.boxes;
+  tl.set("#budget-cam", look(hers, "daughter", [0, own.title[1], FACTS.shots.daughter.size[0], own.row[1] + own.row[3] - own.title[1]], hers[2] / FACTS.shots.daughter.size[0], [0.5, 0.5]), 0);
   const both = [own.state[0], own.row[1], own.spent[0] + own.spent[2] - own.state[0], own.row[3]];
-  tl.to("#budget-cam", { ...look(mia, "mia", both, 3, [0.5, 0.56]), duration: 0.7, ease: "power3.inOut" }, at(59.5));
-  $("#refused > span").textContent = `${FACTS.answers.mia.status} ${FACTS.answers.mia.message}`;
+  tl.to("#budget-cam", { ...look(hers, "daughter", both, 3, [0.5, 0.56]), duration: 0.7, ease: "power3.inOut" }, at(59.5));
+  $("#refused > span").textContent = `${FACTS.answers.daughter.status} ${FACTS.answers.daughter.message}`;
   say("#refused", 60.3);
 
   // 64-68  What it is, said inside the drop.
