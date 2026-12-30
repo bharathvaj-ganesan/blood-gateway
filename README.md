@@ -4,17 +4,41 @@
 
 A 7.4 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-compatible API. Your apps get their own keys, limits and budgets, and the provider keys stay in one place. Written in [Blood](https://github.com/anomalyco/blood).
 
-[![Watch the film](docs/media/film.jpg)](https://github.com/bharathvaj-ganesan/blood-gateway/raw/main/docs/media/film.mp4)
+[![Watch the film](docs/media/film.jpg)](https://bharathvaj-ganesan.github.io/blood-gateway/media/film.mp4)
 
-[Watch the film](https://github.com/bharathvaj-ganesan/blood-gateway/raw/main/docs/media/film.mp4)
+[Watch the film](https://bharathvaj-ganesan.github.io/blood-gateway/media/film.mp4) or visit [the website](https://bharathvaj-ganesan.github.io/blood-gateway/), where you can try the budgets, keys and fallbacks in small demos.
 
 ## Why I built this
 
 I wanted a personal AI gateway that works with the AI tools I already use, and that I can share with my family. Each person or tool gets its own key, so I can see who uses what and what it costs. I can also set a monthly budget, choose which models a key may use, or revoke it.
 
+## Download
+
+> The first release, v0.1.0, isn't out yet. Until it is, the line below doesn't work: [build it from source](#run-it) instead.
+
+```sh
+curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh
+```
+
+It downloads the latest release, checks it, and puts `blood-gateway` into `~/.local/bin`. Read the script before you run it, as you should with any script from the internet.
+
+Or get an archive from [Releases](https://github.com/bharathvaj-ganesan/blood-gateway/releases):
+
+| System | File | Needs |
+|---|---|---|
+| Mac with Apple silicon | `blood-gateway-macos-arm64.tar.gz` | macOS 15 or later |
+| Linux, x64 | `blood-gateway-linux-x64.tar.gz` | glibc 2.28 or later, CA certificates |
+| Linux, arm64 | `blood-gateway-linux-arm64.tar.gz` | glibc 2.28 or later, CA certificates |
+
+To check one, put the `.sha256` file from the same release beside it and run `shasum -a 256 -c blood-gateway-macos-arm64.tar.gz.sha256`, or `sha256sum -c` on Linux. That finds a damaged download, but not one that was changed at its source.
+
+There is no version for Intel Macs, Windows, or Alpine and other musl systems. The Mac program isn't signed by an Apple developer, and Apple hasn't checked it.
+
+An installed program is called `blood-gateway`. The one you build yourself is `./blood_gateway`, as in the commands below.
+
 ## Run it
 
-You need Blood 0.0.25 and clang.
+To build it, you need Blood 0.0.25 and clang.
 
 ```sh
 blood pkg fetch
@@ -49,9 +73,16 @@ Then point your tools at it, with the `bgw_...` key:
 
 Models are named `provider/model`, such as `openai/gpt-4o-mini`. The admin panel is at `http://127.0.0.1:8080/backstage/`.
 
-![The panel's overview: requests, errors, tokens and cost of the last 30 days, a bar for each day, and a table by model.](docs/panel.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/panel-overview-dark.webp">
+  <img src="docs/media/panel-overview-light.webp" alt="The panel's overview: requests, errors, tokens and cost of the last 30 days, a bar for each day, and a table by model.">
+</picture>
 
-The panel shows usage and every request, and changes keys, providers, models, routes and settings. Its Connect page has the steps for Claude Code, Codex, OpenCode, pi, Cline and others.
+The panel shows usage and every request, and changes keys, providers, models, routes and settings. Its Connect page has the steps for Claude Code, Codex, OpenCode, pi, Cline and others. The people and numbers in these pictures are invented.
+
+| Keys | One request |
+|---|---|
+| ![The Keys page: who each key belongs to, its models and limits, and what it spent of its budget](docs/media/panel-keys-light.webp) | ![A request that OpenAI refused with status 429 and Groq answered](docs/media/panel-request-light.webp) |
 
 ### Who may do what
 
@@ -112,6 +143,12 @@ Compared with [tiny-ai-gateway](https://github.com/AshikNesin/tiny-ai-gateway), 
 - blood-gateway uses less memory and CPU, and adds slightly more delay. With 1,000 streams open it peaked at 57 MB, and tiny-ai-gateway at 122 MB.
 - Open streams don't hold threads. `GATEWAY_CONNECTIONS` limits how many connections may be open: 4,000 by default, or fewer if the system allows too few open files. `ulimit -n 10000` raises that.
 - Measured on one M4 Pro Mac on 30 December 2026, with new databases for the memory figures. The provider was a fake one on the same machine, without TLS. blood-gateway opens a new connection for each request, so a real provider adds a delay that isn't shown here.
+
+## The website and its pictures
+
+The site is plain files in `docs/`, without a build step. `node tools/screenshots/make.mjs` builds the gateway, fills a temporary database with invented use, and remakes the panel's pictures, `docs/panel.png`, the social card and the settings in the site's tool picker. Run it after a change to the panel. It needs Node 22.13 or later, Blood and Chrome, and leaves your own gateway alone.
+
+**When v0.1.0 is out,** change `data-released="no"` to `"yes"` at the top of `docs/index.html`, and delete the note under [Download](#download).
 
 ## License
 

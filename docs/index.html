@@ -1,0 +1,334 @@
+<!doctype html>
+<!-- WHEN v0.1.0 IS PUBLISHED: change data-released below from "no" to "yes". The page then shows the
+     install line in place of the way to build from source. Nothing else has to change. -->
+<html lang="en" data-released="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>blood-gateway: one gateway for your AI tools</title>
+<meta name="description" content="A small, self-hosted AI gateway. Every person and tool gets a key with its own budget and limits, and your provider keys stay in one place.">
+<meta name="author" content="Bharathvaj Ganesan">
+<meta name="theme-color" content="#f7f6f5">
+<link rel="canonical" href="https://bharathvaj-ganesan.github.io/blood-gateway/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="blood-gateway">
+<meta property="og:title" content="blood-gateway: one gateway for your AI tools">
+<meta property="og:description" content="A small, self-hosted AI gateway. Every person and tool gets a key with its own budget and limits.">
+<meta property="og:url" content="https://bharathvaj-ganesan.github.io/blood-gateway/">
+<meta property="og:image" content="https://bharathvaj-ganesan.github.io/blood-gateway/media/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="blood-gateway: one gateway for your AI tools, with its admin panel">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="media/icon-180.png">
+<link rel="preload" href="fonts/familjen-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+<script>document.documentElement.classList.add("js")</script>
+</head>
+<body>
+<a class="skip" href="#features">Skip to the features</a>
+<header class="top">
+<div class="wrap">
+<a class="mark" href="./"><img src="logo.svg" alt="" width="34" height="34">blood-gateway</a>
+<button class="menu" type="button" aria-label="Menu" aria-expanded="false" aria-controls="menu"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path class="bars" d="M4 7h16M4 12h16M4 17h16"/><path class="x" d="m6 6 12 12M18 6 6 18"/></svg></button>
+<nav aria-label="Main"><ul class="links" id="menu">
+<li><a href="#features">Features</a></li>
+<li><a href="#tools">Tools</a></li>
+<li><a href="#film">Film</a></li>
+<li><a href="#questions">Questions</a></li>
+<li><a href="https://github.com/bharathvaj-ganesan/blood-gateway">GitHub</a></li>
+</ul></nav>
+</div>
+</header>
+
+<main id="top">
+<div class="hero">
+<div class="wrap body">
+<h1>blood-gateway<span class="sr">, a self-hosted AI gateway</span></h1>
+<div class="split">
+<div>
+<p class="say">One gateway for your AI tools, with a key and a budget for each.</p>
+<p class="sub">Claude Code, your editor and your family all call one address. It passes them on to OpenAI, Anthropic, Gemini, OpenRouter or any OpenAI-compatible API, and shows who spent what.</p>
+<div class="out-now">
+<div class="line"><code tabindex="0" role="group" aria-label="Install command">curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh</code><button class="copy" type="button" hidden>Copy</button></div>
+<p class="facts"><a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/install.sh">Read the script</a> before you run it. Free and open source, MIT.<br>A Mac with Apple silicon and macOS 15 or later, or Linux on x64 or arm64.</p>
+</div>
+<div class="not-yet">
+<div class="line"><code tabindex="0" role="group" aria-label="Commands to build it">git clone https://github.com/bharathvaj-ganesan/blood-gateway &amp;&amp; cd blood-gateway &amp;&amp; blood pkg fetch &amp;&amp; blood build</code><button class="copy" type="button" hidden>Copy</button></div>
+<p class="facts">There is no release to install yet. Until then, build it with <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.25">Blood 0.0.25</a> and clang, on a Mac with Apple silicon or on Linux. Free and open source, MIT.</p>
+</div>
+<div class="btns" style="margin-top:22px"><a class="btn btn-main" href="https://github.com/bharathvaj-ganesan/blood-gateway">View on GitHub</a><a class="btn btn-line" href="#film">Watch the film</a></div>
+</div>
+<div id="hero-demo"><div class="gw dark-card">
+<fieldset><legend>Who asks</legend><div class="picks">
+<label><input type="radio" name="who" value="claude-code" checked><span>My Claude Code</span></label>
+<label><input type="radio" name="who" value="daughter-homework"><span>Daughter’s homework</span></label>
+<label><input type="radio" name="who" value="wife-tablet"><span>Wife’s tablet</span></label>
+</div></fieldset>
+<div class="act" style="justify-content:space-between;align-items:end">
+<fieldset style="margin:0"><legend>For which model</legend><div class="picks">
+<label><input type="radio" name="model" value="fast"><span>fast</span></label>
+<label><input type="radio" name="model" value="large" checked><span>large</span></label>
+<label><input type="radio" name="model" value="home"><span>home</span></label>
+</div></fieldset>
+<button class="push send" type="button">Send a request</button>
+</div>
+<dl class="out"><div><dt>Status</dt><dd>200</dd></div></dl>
+<div class="meter"><span>Budget this month</span><span class="left"></span></div>
+<div class="bar" aria-hidden="true"><i></i></div>
+</div></div>
+</div>
+</div>
+</div>
+
+<div id="features">
+<nav class="strip" aria-label="Features"><div class="wrap"><ul><li><a href="#budget">Budgets</a></li><li><a href="#revoke">Revoking</a></li><li><a href="#models">Models per key</a></li><li><a href="#formats">Formats</a></li><li><a href="#fallback">Fallback</a></li><li><a href="#log">Request log</a></li></ul>
+<button class="pause" type="button" aria-label="Pause the demonstrations" aria-pressed="false"><svg viewBox="0 0 18 18" aria-hidden="true"><path class="stop" d="M3 2h4v14H3zM11 2h4v14h-4z"/><path class="go" d="M4 1.5v15l12-7.5z"/></svg></button></div></nav>
+
+<section class="group">
+<div class="wrap">
+<div class="head"><h2>A key for each person and tool</h2>
+<p class="lead">These cards are small web versions of the gateway. The people, prices and requests are invented, and nothing you press leaves this page.</p></div>
+<div class="feats">
+<article class="f w" id="budget">
+<div class="stage red"><div class="gw">
+<div class="who"><div><strong>Wife’s tablet</strong><small>wife-tablet</small></div><div></div></div>
+<div class="meter"><span>Spent this month</span><span class="left"></span></div><div class="bar" aria-hidden="true"><i></i></div>
+<ul class="lines"></ul>
+<div class="act"><button class="push" type="button">Send a request</button><button class="quiet" type="button">Start again</button></div>
+</div></div>
+<h3>Set a monthly budget</h3>
+<p>This key has $2 a month. Once that is spent, its requests get a 429 with the day it resets. Requests that are still running hold their share, so a burst can’t run far past it.</p>
+</article>
+<article class="f" id="revoke">
+<div class="stage"><div class="gw">
+<div class="who"><div><strong>Old laptop</strong><small>old-laptop</small></div><div><span class="state"></span><button class="quiet" type="button">Revoke</button></div></div>
+<ul class="lines"></ul>
+<button class="push" type="button">Send with both keys</button>
+</div></div>
+<h3>Revoke one key</h3>
+<p>Its next request gets a 401. Every other key goes on working, and your provider keys don’t have to change.</p>
+</article>
+<article class="f" id="models">
+<div class="stage"><div class="gw">
+<fieldset><legend>Daughter’s key may use</legend><div class="picks">
+<label><input type="checkbox" value="fast" checked><span>fast</span></label>
+<label><input type="checkbox" value="large"><span>large</span></label>
+<label><input type="checkbox" value="home" checked><span>home</span></label>
+</div></fieldset>
+<p class="cap">Send a request for</p>
+<div class="act"><button class="quiet" type="button" value="fast">fast</button><button class="quiet" type="button" value="large">large</button><button class="quiet" type="button" value="home">home</button></div>
+<ul class="lines"></ul>
+</div></div>
+<h3>Choose the models</h3>
+<p>Give a key a list of models, or all of one provider with <code>openai/*</code>. Anything else gets a 403.</p>
+</article>
+<article class="f w" id="formats">
+<div class="stage"><div class="gw">
+<fieldset><legend>Your app speaks</legend><div class="picks">
+<label><input type="radio" name="format" value="openai"><span>OpenAI’s format</span></label>
+<label><input type="radio" name="format" value="anthropic" checked><span>Anthropic’s format</span></label>
+</div></fieldset>
+<fieldset><legend>The model is at</legend><div class="picks">
+<label><input type="radio" name="to" value="openai"><span>OpenAI</span></label>
+<label><input type="radio" name="to" value="anthropic"><span>Anthropic</span></label>
+<label><input type="radio" name="to" value="gemini" checked><span>Gemini</span></label>
+</div></fieldset>
+<ul class="flow"></ul>
+</div></div>
+<h3>Use any model from any app</h3>
+<p>The gateway translates the request and the answer, streams included. An app made for OpenAI can talk to Claude, and Claude Code to Gemini.</p>
+</article>
+</div>
+</div>
+</section>
+
+<section class="group night">
+<div class="wrap">
+<div class="head"><h2>When a provider fails, and after</h2></div>
+<div class="feats">
+<article class="f w" id="fallback">
+<div class="stage"><div class="gw dark-card">
+<fieldset><legend>Out of order right now</legend><div class="picks">
+<label><input type="checkbox" value="openai" checked><span>OpenAI</span></label>
+<label><input type="checkbox" value="groq"><span>Groq</span></label>
+</div></fieldset>
+<div class="act"><button class="push" type="button">Send a request for fast</button></div>
+<ol class="hops"><li><b>openai/gpt-4o-mini</b><span></span></li><li><b>groq/llama-3.3-70b-versatile</b><span></span></li><li><b>anthropic/claude-haiku-4-5</b><span></span></li></ol>
+<p class="end-line"></p>
+</div></div>
+<h3>Fall back before the answer starts</h3>
+<p>Here <code>fast</code> is a route: a name of your own with several models behind it. While the app has received nothing, a failed request can move on to the next one. After the first words it can’t, because the app would get two answers in one.</p>
+</article>
+<article class="f" id="why">
+<div class="stage"><div class="gw dark-card">
+<table class="sizes"><thead><tr><th scope="col">One request</th><th scope="col">Goes to</th></tr></thead><tbody>
+<tr><th scope="row"><code>fast</code></th><td>a route of yours</td></tr>
+<tr><th scope="row"><code>writer</code></th><td>a model you named</td></tr>
+<tr><th scope="row"><code>openai/gpt-4o-mini</code></th><td>that model itself</td></tr>
+</tbody></table>
+</div></div>
+<h3>Give models your own names</h3>
+<p>Point every tool at <code>fast</code>, and choose the model behind it in the panel. The change is in use at once, and no tool has to be set up again.</p>
+</article>
+<article class="f x" id="log">
+<div class="stage"><div class="gw dark-card">
+<div class="search"><div><label class="sr" for="find">Search the sample log</label><input id="find" type="search" placeholder="Search requests" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+<div class="try"><button type="button">status:error</button><button type="button">key:daughter</button><button type="button">in&gt;5000</button></div></div>
+<div class="logs"><div class="rows"><table><caption class="sr">Sample request log. Press a time to see that request.</caption><thead><tr><th scope="col">When</th><th scope="col">Status</th><th scope="col">Model</th><th scope="col">Key</th><th scope="col">Cost</th></tr></thead><tbody></tbody></table></div>
+<div><p class="sum"></p><dl class="detail"></dl></div></div>
+</div></div>
+<h3>See each request, but not its words</h3>
+<p>The log keeps who asked, which model answered, the tokens, the cost and the time. Prompts and answers are never stored, and no setting turns that on. A provider’s error message is kept, up to 300 characters.</p>
+</article>
+</div>
+</div>
+</section>
+</div>
+
+<section class="looks" id="tools">
+<div class="wrap">
+<div class="head"><h2>Works with the tools you already use</h2>
+<p class="lead">Pick one to see its settings. The panel’s Connect page shows the same steps, with your own address and model filled in.</p></div>
+<div class="wear">
+<fieldset><legend>Your tool</legend><div class="shelf" id="tool-list"></div></fieldset>
+<div class="sheet" id="tool-steps"><h3>Any tool</h3><p>Tools for OpenAI use the address <code>http://127.0.0.1:8080/v1</code>. Claude Code and Anthropic’s libraries use <code>http://127.0.0.1:8080</code>. Both take a gateway key, which starts with <code>bgw_</code>.</p></div>
+</div>
+</div>
+</section>
+
+<section class="group" id="panel">
+<div class="wrap">
+<div class="head"><h2>The panel that comes with it</h2>
+<p class="lead">It is in the same program, at <code>/backstage/</code>. These are pictures of the real panel, filled with an invented family. It follows your system’s light or dark mode.</p></div>
+<div class="shots">
+<figure><a href="media/panel-overview-light.webp"><img src="media/panel-overview-light.webp" alt="The Overview page: requests, errors, tokens and cost of the last 30 days, and a bar for each day" width="1280" height="800" loading="lazy"></a><figcaption><b>Overview.</b> What went through the gateway, by model, provider, key or app.</figcaption></figure>
+<figure><a href="media/panel-keys-light.webp"><img src="media/panel-keys-light.webp" alt="The Keys page: who each key belongs to, its models and limits, and what it spent of its budget" width="1280" height="800" loading="lazy"></a><figcaption><b>Keys.</b> Whose each one is, and what is left of its budget.</figcaption></figure>
+<figure><a href="media/panel-request-dark.webp"><img src="media/panel-request-dark.webp" alt="The Requests page in dark mode with one request open: OpenAI refused the first try with status 429, and Groq answered the second" width="1280" height="800" loading="lazy"></a><figcaption><b>Requests.</b> One that failed at OpenAI and was answered by Groq.</figcaption></figure>
+<figure><a href="media/panel-providers-light.webp"><img src="media/panel-providers-light.webp" alt="The Providers page: Groq, a local server, OpenAI and Anthropic are ready, Gemini and OpenRouter have no key yet" width="1280" height="800" loading="lazy"></a><figcaption><b>Providers.</b> The built-in ones, and others you add.</figcaption></figure>
+<figure><a href="media/panel-connect-light.webp"><img src="media/panel-connect-light.webp" alt="The Connect page: fifteen tools to pick from, and the first steps for Claude Code" width="1280" height="800" loading="lazy"></a><figcaption><b>Connect.</b> Steps to copy for each tool.</figcaption></figure>
+</div>
+</div>
+</section>
+
+<section class="later" id="more">
+<div class="wrap">
+<h2>Small enough for a spare computer</h2>
+<div>
+<table class="sizes"><caption class="sr">Measured use of blood-gateway and tiny-ai-gateway. Lower is better.</caption>
+<thead><tr><th scope="col">Lower is better</th><th scope="col">blood-gateway</th><th scope="col">tiny-ai-gateway</th></tr></thead><tbody>
+<tr><th scope="row">Memory after starting</th><td>12 MB</td><td>39 MB</td></tr>
+<tr><th scope="row">Memory with 100 streams open</th><td>21 MB</td><td>49 MB</td></tr>
+<tr><th scope="row">Most memory with 1,000 streams</th><td>57 MB</td><td>122 MB</td></tr>
+<tr><th scope="row">CPU time per streamed request</th><td>0.9 ms</td><td>1.3 ms</td></tr>
+<tr><th scope="row">Delay added to a streamed request</th><td>0.3 ms</td><td>0.1 ms</td></tr>
+</tbody></table>
+<p class="facts">The program is one file of about 7.4 MB. <a href="https://github.com/AshikNesin/tiny-ai-gateway">tiny-ai-gateway</a> is a similar gateway in Go that inspired this one. Measured on one M4 Pro Mac on 30 December 2026, with a fake provider on the same machine and no TLS, so a real provider adds a delay that isn’t shown.</p>
+</div>
+</div>
+</section>
+
+<section class="later" id="also">
+<div class="wrap">
+<h2>Also in the gateway</h2>
+<div>
+<ul>
+<li><b>Accounts.</b> Admins change everything. Members see only their own keys and what those spent.</li>
+<li><b>Limits.</b> Requests and tokens a minute, requests at once, and a date a key expires.</li>
+<li><b>Hashed keys.</b> The database holds a hash of each gateway key, so a copy of it gives nobody a working one.</li>
+<li><b>Encrypted provider keys.</b> Those you add in the panel are sealed with a secret that stays outside the database.</li>
+<li><b>One SQLite file.</b> Settings, keys and the log are in it, and requests don’t wait for it.</li>
+<li><b>Settings as a file.</b> Export and import them to copy a setup or keep it in Git. Keys are never in there.</li>
+</ul>
+</div>
+</div>
+</section>
+
+<section class="later" id="limits">
+<div class="wrap">
+<h2>What it doesn’t do</h2>
+<div>
+<ul>
+<li><b>HTTPS.</b> It has none of its own. Put a proxy with TLS in front before you use it over a network.</li>
+<li><b>Several machines.</b> It is one process with one database, and two gateways can’t share it.</li>
+<li><b>Budgets without a price.</b> A model whose price isn’t known counts as $0, so a budget doesn’t limit it.</li>
+<li><b>Codex with other providers.</b> Codex needs OpenAI’s Responses API, which is passed on to OpenAI only.</li>
+</ul>
+<p style="margin-top:16px">The reasons are in the <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/adr/README.md">decision records</a>, with what else was possible.</p>
+</div>
+</div>
+</section>
+
+<section class="film night" id="film">
+<div class="wrap">
+<div class="head"><h2>blood-gateway on film</h2></div>
+<div class="screen"><img src="media/film.jpg" alt="" width="1920" height="1080" loading="lazy"><a class="play" href="media/film.mp4"><span><svg viewBox="0 0 22 22" aria-hidden="true"><path d="M5 2v18l15-9z"/></svg>Play the film</span></a></div>
+</div>
+</section>
+
+<section class="get" id="install">
+<div class="wrap">
+<div><h2>Install blood-gateway</h2>
+<div class="out-now">
+<p>Paste this line into a terminal. It downloads the latest release, checks it, and puts <code>blood-gateway</code> into <code>~/.local/bin</code>.</p>
+<div class="line"><code tabindex="0" role="group" aria-label="Install command">curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh</code><button class="copy" type="button" hidden>Copy</button></div>
+<p class="facts">For a Mac with Apple silicon and macOS 15 or later, or Linux on x64 or arm64 with glibc 2.28 or later and CA certificates. It isn’t signed by an Apple developer, and Apple hasn’t checked it. The checksum finds a damaged download, but not one that was changed at its source. <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/install.sh">Read the script</a> before you run it.</p>
+<div class="btns"><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway/releases">Get the files yourself</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway">Build it from source</a></div>
+</div>
+<div class="not-yet">
+<p>There is no release yet, so for now you build it yourself. You need Blood 0.0.25 and clang.</p>
+<div class="code"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0" role="group" aria-label="Commands to build it"><code>git clone https://github.com/bharathvaj-ganesan/blood-gateway
+cd blood-gateway
+blood pkg fetch
+blood build</code></pre></div>
+<p class="facts">This makes the program <code>./blood_gateway</code>. Builds are checked on a Mac with Apple silicon and on Linux. The first release will have files for both, and one line to install them.</p>
+<div class="btns"><a class="btn btn-line" href="https://github.com/anomalyco/blood/releases/tag/v0.0.25">Get Blood 0.0.25</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway#run-it">Read the steps</a></div>
+</div>
+</div>
+<div><h3>Then set it up</h3>
+<ol class="steps">
+<li>Make a secret and start it, with the <a href="https://github.com/bharathvaj-ganesan/blood-gateway#run-it">two commands in the README</a>.</li>
+<li>Open <b>127.0.0.1:8080/backstage/</b> on the same machine and sign up. The first account is the admin, and sign-up closes after it.</li>
+<li>On <b>Providers</b>, add a key for OpenAI, Anthropic, Gemini or OpenRouter, or add another provider.</li>
+<li>On <b>Keys</b>, create a gateway key. It is shown once.</li>
+<li>On <b>Connect</b>, pick your tool and copy its settings.</li>
+</ol></div>
+</div>
+</section>
+
+<section class="faq" id="questions">
+<div class="wrap">
+<h2>Questions</h2>
+<div>
+<details open><summary>What does it cost?</summary><p>The gateway is free and open source under the MIT license. You pay your providers for what you use, as before, with your own keys.</p></details>
+<details><summary>Where is my data?</summary><p>In one SQLite file on the computer that runs the gateway. It connects to the providers you set up, and to <a href="https://models.dev">models.dev</a> for list prices. <code>GATEWAY_PRICES=off</code> stops the second.</p></details>
+<details><summary>Does it store prompts?</summary><p>No, and no answers either. They pass through to the provider, who sees them under its own terms. The one exception is an error message: a provider could quote a piece of a request in it, and the log keeps up to 300 characters.</p></details>
+<details><summary>Where do my provider keys go?</summary><p>They stay in the gateway. Add them in the panel, where they are encrypted before they are saved, or give them as environment variables. If you lose the secret that encrypts them, you have to add them again.</p></details>
+<details><summary>Can I share it with my family?</summary><p>Yes, that is why it was made. Give each person an account and a key with a budget. They can see what their own keys spent. As admin you see who used which model, but not what they wrote.</p></details>
+<details><summary>How does it know what a request costs?</summary><p>It takes the cost the provider reports, then the price you set, then the list price from models.dev. Without any of them a request counts as $0, and budgets don’t limit it.</p></details>
+<details><summary>Which systems does it run on?</summary><p>Macs with Apple silicon and macOS 15 or later, and Linux on x64 or arm64 with glibc 2.28 or later. There is no version for Intel Macs, Windows, or Alpine and other musl systems.</p></details>
+<details><summary>Why is it called blood-gateway?</summary><p>It is written in <a href="https://github.com/anomalyco/blood">Blood</a>, a young programming language from Anomaly. The gateway is at version 0.1, so expect rough edges and <a href="https://github.com/bharathvaj-ganesan/blood-gateway/issues">report them</a>.</p></details>
+</div>
+</div>
+</section>
+</main>
+<footer class="end night">
+<div class="wrap">
+<a class="mark" href="./"><img src="logo.svg" alt="" width="34" height="34">blood-gateway</a>
+<ul>
+<li><a href="https://github.com/bharathvaj-ganesan/blood-gateway">Source</a></li>
+<li><a href="https://github.com/bharathvaj-ganesan/blood-gateway/releases">Releases</a></li>
+<li><a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/adr/README.md">Decisions</a></li>
+<li><a href="https://github.com/bharathvaj-ganesan/blood-gateway/issues">Report a bug</a></li>
+</ul>
+<p class="by">Made by <a href="https://bharathvaj.com">Bharathvaj Ganesan</a></p>
+<p>blood-gateway is free under the MIT license. This page has no trackers and loads nothing from other sites. It is set in <a href="fonts/FamiljenGrotesk-OFL.txt">Familjen Grotesk</a> and <a href="fonts/JetBrainsMono-OFL.txt">JetBrains Mono</a>, under the SIL Open Font License. Product names belong to their owners, and blood-gateway isn’t affiliated with them.</p>
+</div>
+</footer>
+<div class="sr" id="say" aria-live="polite"></div>
+<script src="gateway.js"></script>
+<script src="connect.js"></script>
+<script src="site.js"></script>
+</body>
+</html>
