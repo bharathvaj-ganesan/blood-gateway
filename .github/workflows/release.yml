@@ -1,4 +1,5 @@
-# A pushed tag such as v0.1.0 makes a draft release. A person reads it and publishes it.
+# A pushed tag such as v0.1.0 makes a draft release. A person reads it and publishes it. The image is
+# published by docker.yml.
 name: release
 on:
   push:
@@ -10,14 +11,26 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
-  archives:
+  # Stops when the tag, the program's version and the changelog don't agree.
+  notes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: read
-    uses: ./.github/workflows/archives.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tools/release.sh > notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
 
   # The only job that may write, so it runs nothing from the repository.
   draft:
-    needs: archives
+    needs: notes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -25,23 +38,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          merge-multiple: true
+          name: notes
       - name: Make the draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          files=()
-          for platform in macos-arm64 linux-x64 linux-arm64; do
-            file=blood-gateway-$platform.tar.gz
-            sha256sum -c "$file.sha256"
-            files+=("$file" "$file.sha256")
-          done
           # Someone may have made a release already, or a draft. If GitHub doesn't answer, this stops.
           made=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
           if grep -qxF -- "$TAG" <<< "$made"; then
             echo "$TAG has a release already, leaving it alone."
             exit
           fi
-          gh release create "$TAG" --draft --verify-tag --title "blood-gateway ${TAG#v}" --notes-file notes.md "${files[@]}"
+          gh release create "$TAG" --draft --verify-tag --title "blood-gateway ${TAG#v}" --notes-file notes.md

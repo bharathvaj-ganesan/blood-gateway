@@ -1,6 +1,7 @@
 # Builds blood-gateway from source, for linux/amd64 and linux/arm64. docs/docker.md says how to use it.
 
-# AlmaLinux 8 has glibc 2.28, as in the release archives. The image that runs has a newer one.
+# AlmaLinux 8 has glibc 2.28, and a program needs at least the glibc it was built with. The image that
+# runs has a newer one.
 FROM almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342 AS build
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN dnf install -y -q binutils clang git-core lld && dnf clean all

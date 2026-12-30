@@ -8,57 +8,41 @@ A 7.4 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-com
 
 [Watch the film](https://bharathvaj-ganesan.github.io/blood-gateway/media/film.mp4) or visit [the website](https://bharathvaj-ganesan.github.io/blood-gateway/), where you can try the budgets, keys and fallbacks in small demos.
 
+[![Deploy to Coolify](docs/media/deploy-coolify.svg)](docs/docker.md#coolify)
+
 ## Why I built this
 
 I wanted a personal AI gateway that works with the AI tools I already use, and that I can share with my family. Each person or tool gets its own key, so I can see who uses what and what it costs. I can also set a monthly budget, choose which models a key may use, or revoke it.
 
-## Download
-
-> The first release, v0.1.0, isn't out yet. Until it is, the line below doesn't work: [build it from source](#run-it) instead.
-
-```sh
-curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh
-```
-
-It downloads the latest release, checks it, and puts `blood-gateway` into `~/.local/bin`. Read the script before you run it, as you should with any script from the internet.
-
-Or get an archive from [Releases](https://github.com/bharathvaj-ganesan/blood-gateway/releases):
-
-| System | File | Needs |
-|---|---|---|
-| Mac with Apple silicon | `blood-gateway-macos-arm64.tar.gz` | macOS 15 or later |
-| Linux, x64 | `blood-gateway-linux-x64.tar.gz` | glibc 2.28 or later, CA certificates |
-| Linux, arm64 | `blood-gateway-linux-arm64.tar.gz` | glibc 2.28 or later, CA certificates |
-
-To check one, put the `.sha256` file from the same release beside it and run `shasum -a 256 -c blood-gateway-macos-arm64.tar.gz.sha256`, or `sha256sum -c` on Linux. That finds a damaged download, but not one that was changed at its source.
-
-There is no version for Intel Macs, Windows, or Alpine and other musl systems. The Mac program isn't signed by an Apple developer, and Apple hasn't checked it.
-
-An installed program is called `blood-gateway`. The one you build yourself is `./blood_gateway`, as in the commands below.
-
 ## Run it
 
-To build it, you need Blood 0.0.25 and clang.
+You need [Docker](https://docs.docker.com/engine/install/) on Linux, on x64 or 64-bit ARM such as a Raspberry Pi 4. Paste this into a terminal. It makes a secret, starts the gateway and makes your admin account:
 
 ```sh
-blood pkg fetch
-blood build
+(umask 077; set -C
+ echo "GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" > blood-gateway.env)
+
+docker run -d --name blood-gateway --restart unless-stopped --stop-timeout 35 \
+  --env-file blood-gateway.env -p 127.0.0.1:8080:8080 -v blood-gateway:/data \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0
+
+docker exec blood-gateway blood-gateway users create admin --role admin
 ```
 
-Make a secret, once. It encrypts provider keys:
+The last command prints the password of `admin`, once. Open `http://127.0.0.1:8080/backstage/`, sign in, and choose a password of your own on the Account page.
 
-```sh
-mkdir -p ~/.config/blood-gateway
-(umask 077; set -C; echo "GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" > ~/.config/blood-gateway/env)
-```
+Keep a copy of `blood-gateway.env` somewhere safe. The secret in it encrypts the provider keys you add, and without it they have to be added again.
 
-Then start it:
+Only the machine itself reaches the port. If it is a server, `ssh -L 8080:127.0.0.1:8080 YOUR-SERVER` brings the panel to your own computer. To use the gateway from elsewhere for good, put [TLS in front](docs/docker.md#tls-in-front).
 
-```sh
-(set -a; . ~/.config/blood-gateway/env; ./blood_gateway serve)
-```
+If your server runs Coolify, [deploy it there](docs/docker.md#coolify): paste one file and deploy.
 
-Open `http://127.0.0.1:8080/backstage/` and sign up. The first account is an admin, and can only be made on the machine itself. After that, sign-up is closed. Then, in the panel:
+[Run it with Docker, Compose or Coolify](docs/docker.md) has the rest: a Compose file, [backups](docs/docker.md#back-up-and-restore), [updates](docs/docker.md#update), and [Ollama on the same machine](docs/docker.md#ollama-and-other-providers-on-the-host).
+
+### Set it up
+
+In the panel:
 
 1. **Providers**: press "Add a key" next to OpenAI, Anthropic, Gemini or OpenRouter, or add another provider.
 2. **Keys**: create a gateway key, `bgw_...`. It is shown once.
@@ -91,11 +75,11 @@ The panel shows usage and every request, and changes keys, providers, models, ro
 | Admin | Sees and changes everything |
 | Member | Sees their own keys, and what those used and spent. Changes nothing but their password |
 
-An admin creates each key and chooses whose it is. Removing a person revokes their keys. If you forget the only admin's password, run `./blood_gateway users password NAME`.
+An admin creates each key and chooses whose it is. Removing a person revokes their keys. If you forget the only admin's password, `docker exec blood-gateway blood-gateway users password NAME` gives you a new one.
 
-An admin adds other people on the Users page. To let them sign up themselves, start the gateway with `GATEWAY_SIGNUPS=on`. They become members, and have no key until an admin gives them one.
+An admin adds other people on the Users page. To let them sign up themselves, put `GATEWAY_SIGNUPS=on` into `blood-gateway.env` and [start a new container](docs/docker.md#update). They become members, and have no key until an admin gives them one.
 
-On a server without a browser, make the first account with `./blood_gateway users create NAME --role admin`. Scripts can use the JSON API with `GATEWAY_ADMIN_TOKEN`; the panel doesn't need it.
+Scripts can use the JSON API with `GATEWAY_ADMIN_TOKEN`; the panel doesn't need it.
 
 ## What it does
 
@@ -117,7 +101,39 @@ All of it is in the panel, and a change is in use at once:
 | Users | Who may sign in, and their role |
 | Settings | Limits for new keys, how long the log is kept |
 
-To copy a setup to another machine, or keep it in Git, `./blood_gateway config export` and `config import` do the same with a file. It never contains keys. `./blood_gateway help` lists every command and environment variable.
+To copy a setup to another machine, or keep it in Git, export it to a file and import it there. The file never contains keys.
+
+```sh
+docker exec blood-gateway blood-gateway config export > config.json
+docker run --rm -v blood-gateway:/data -v "$PWD/config.json:/config.json:ro" \
+  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0 config import /config.json
+```
+
+`docker exec blood-gateway blood-gateway help` lists every command and environment variable.
+
+## Build it from source
+
+This works on Linux, and on a Mac with Apple silicon and macOS 15 or later. You need [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and clang.
+
+```sh
+git clone https://github.com/bharathvaj-ganesan/blood-gateway.git
+cd blood-gateway
+blood pkg fetch
+blood build
+```
+
+Make a secret, once, and start it:
+
+```sh
+mkdir -p ~/.config/blood-gateway
+(umask 077; set -C; echo "GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" > ~/.config/blood-gateway/env)
+
+(set -a; . ~/.config/blood-gateway/env; ./blood_gateway serve)
+```
+
+Open `http://127.0.0.1:8080/backstage/` on the same machine and sign up. The first account is an admin, and sign-up closes after it. The database, `blood-gateway.db`, is made in the folder where you start the program. In this README's other commands, write `./blood_gateway` for `docker exec blood-gateway blood-gateway`.
+
+To build the image instead, see [docs/docker.md](docs/docker.md#build-the-image-yourself).
 
 ## Good to know
 
@@ -147,8 +163,6 @@ Compared with [tiny-ai-gateway](https://github.com/AshikNesin/tiny-ai-gateway), 
 ## The website and its pictures
 
 The site is plain files in `docs/`, without a build step. `node tools/screenshots/make.mjs` builds the gateway, fills a temporary database with invented use, and remakes the panel's pictures, `docs/panel.png`, the social card and the settings in the site's tool picker. Run it after a change to the panel. It needs Node 22.13 or later, Blood and Chrome, and leaves your own gateway alone.
-
-**When v0.1.0 is out,** change `data-released="no"` to `"yes"` at the top of `docs/index.html`, and delete the note under [Download](#download).
 
 ## License
 

@@ -1,7 +1,5 @@
 <!doctype html>
-<!-- WHEN v0.1.0 IS PUBLISHED: change data-released below from "no" to "yes". The page then shows the
-     install line in place of the way to build from source. Nothing else has to change. -->
-<html lang="en" data-released="no">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -50,14 +48,8 @@
 <div>
 <p class="say">One gateway for your AI tools, with a key and a budget for each.</p>
 <p class="sub">Claude Code, your editor and your family all call one address. It passes them on to OpenAI, Anthropic, Gemini, OpenRouter or any OpenAI-compatible API, and shows who spent what.</p>
-<div class="out-now">
-<div class="line"><code tabindex="0" role="group" aria-label="Install command">curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh</code><button class="copy" type="button" hidden>Copy</button></div>
-<p class="facts"><a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/install.sh">Read the script</a> before you run it. Free and open source, MIT.<br>A Mac with Apple silicon and macOS 15 or later, or Linux on x64 or arm64.</p>
-</div>
-<div class="not-yet">
-<div class="line"><code tabindex="0" role="group" aria-label="Commands to build it">git clone https://github.com/bharathvaj-ganesan/blood-gateway &amp;&amp; cd blood-gateway &amp;&amp; blood pkg fetch &amp;&amp; blood build</code><button class="copy" type="button" hidden>Copy</button></div>
-<p class="facts">There is no release to install yet. Until then, build it with <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.25">Blood 0.0.25</a> and clang, on a Mac with Apple silicon or on Linux. Free and open source, MIT.</p>
-</div>
+<div class="line"><code tabindex="0" role="group" aria-label="Command to download the image">docker pull ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0</code><button class="copy" type="button" hidden>Copy</button></div>
+<p class="facts">This downloads the image. Then <a href="#install">start it with three commands</a>.<br>For Docker on Linux, x64 or arm64. Free and open source, MIT.</p>
 <div class="btns" style="margin-top:22px"><a class="btn btn-main" href="https://github.com/bharathvaj-ganesan/blood-gateway">View on GitHub</a><a class="btn btn-line" href="#film">Watch the film</a></div>
 </div>
 <div id="hero-demo"><div class="gw dark-card">
@@ -269,27 +261,26 @@
 
 <section class="get" id="install">
 <div class="wrap">
-<div><h2>Install blood-gateway</h2>
-<div class="out-now">
-<p>Paste this line into a terminal. It downloads the latest release, checks it, and puts <code>blood-gateway</code> into <code>~/.local/bin</code>.</p>
-<div class="line"><code tabindex="0" role="group" aria-label="Install command">curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh</code><button class="copy" type="button" hidden>Copy</button></div>
-<p class="facts">For a Mac with Apple silicon and macOS 15 or later, or Linux on x64 or arm64 with glibc 2.28 or later and CA certificates. It isn’t signed by an Apple developer, and Apple hasn’t checked it. The checksum finds a damaged download, but not one that was changed at its source. <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/install.sh">Read the script</a> before you run it.</p>
-<div class="btns"><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway/releases">Get the files yourself</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway">Build it from source</a></div>
-</div>
-<div class="not-yet">
-<p>There is no release yet, so for now you build it yourself. You need Blood 0.0.25 and clang.</p>
-<div class="code"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0" role="group" aria-label="Commands to build it"><code>git clone https://github.com/bharathvaj-ganesan/blood-gateway
-cd blood-gateway
-blood pkg fetch
-blood build</code></pre></div>
-<p class="facts">This makes the program <code>./blood_gateway</code>. Builds are checked on a Mac with Apple silicon and on Linux. The first release will have files for both, and one line to install them.</p>
-<div class="btns"><a class="btn btn-line" href="https://github.com/anomalyco/blood/releases/tag/v0.0.25">Get Blood 0.0.25</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway#run-it">Read the steps</a></div>
+<div><h2>Run blood-gateway</h2>
+<div>
+<p>You need Docker on Linux. These commands make a secret, start the gateway and make your admin account.</p>
+<div class="code"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0" role="group" aria-label="Commands to run it"><code>(umask 077; set -C
+ echo "GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" &gt; blood-gateway.env)
+
+docker run -d --name blood-gateway --restart unless-stopped --stop-timeout 35 \
+  --env-file blood-gateway.env -p 127.0.0.1:8080:8080 -v blood-gateway:/data \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0
+
+docker exec blood-gateway blood-gateway users create admin --role admin</code></pre></div>
+<p class="facts">For x64 and 64-bit ARM, such as a Raspberry Pi 4 with a 64-bit system. Keep a copy of <code>blood-gateway.env</code>: without the secret in it, you have to add your provider keys again.</p>
+<div class="btns"><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md#coolify">Deploy to Coolify</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md#compose">Use Compose</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway#build-it-from-source">Build it from source</a></div>
 </div>
 </div>
 <div><h3>Then set it up</h3>
 <ol class="steps">
-<li>Make a secret and start it, with the <a href="https://github.com/bharathvaj-ganesan/blood-gateway#run-it">two commands in the README</a>.</li>
-<li>Open <b>127.0.0.1:8080/backstage/</b> on the same machine and sign up. The first account is the admin, and sign-up closes after it.</li>
+<li>Copy the password that the last command prints. It is shown once.</li>
+<li>Open <b>127.0.0.1:8080/backstage/</b> on the same machine and sign in as <b>admin</b>. For a server, the guide has <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md#tls-in-front">TLS in front</a>.</li>
 <li>On <b>Providers</b>, add a key for OpenAI, Anthropic, Gemini or OpenRouter, or add another provider.</li>
 <li>On <b>Keys</b>, create a gateway key. It is shown once.</li>
 <li>On <b>Connect</b>, pick your tool and copy its settings.</li>
@@ -302,12 +293,13 @@ blood build</code></pre></div>
 <h2>Questions</h2>
 <div>
 <details open><summary>What does it cost?</summary><p>The gateway is free and open source under the MIT license. You pay your providers for what you use, as before, with your own keys.</p></details>
-<details><summary>Where is my data?</summary><p>In one SQLite file on the computer that runs the gateway. It connects to the providers you set up, and to <a href="https://models.dev">models.dev</a> for list prices. <code>GATEWAY_PRICES=off</code> stops the second.</p></details>
+<details><summary>Where is my data?</summary><p>In one SQLite file, in a Docker volume on the machine that runs the gateway. It connects to the providers you set up, and to <a href="https://models.dev">models.dev</a> for list prices. <code>GATEWAY_PRICES=off</code> stops the second.</p></details>
 <details><summary>Does it store prompts?</summary><p>No, and no answers either. They pass through to the provider, who sees them under its own terms. The one exception is an error message: a provider could quote a piece of a request in it, and the log keeps up to 300 characters.</p></details>
 <details><summary>Where do my provider keys go?</summary><p>They stay in the gateway. Add them in the panel, where they are encrypted before they are saved, or give them as environment variables. If you lose the secret that encrypts them, you have to add them again.</p></details>
 <details><summary>Can I share it with my family?</summary><p>Yes, that is why it was made. Give each person an account and a key with a budget. They can see what their own keys spent. As admin you see who used which model, but not what they wrote.</p></details>
 <details><summary>How does it know what a request costs?</summary><p>It takes the cost the provider reports, then the price you set, then the list price from models.dev. Without any of them a request counts as $0, and budgets don’t limit it.</p></details>
-<details><summary>Which systems does it run on?</summary><p>Macs with Apple silicon and macOS 15 or later, and Linux on x64 or arm64 with glibc 2.28 or later. There is no version for Intel Macs, Windows, or Alpine and other musl systems.</p></details>
+<details><summary>Which systems does it run on?</summary><p>Linux with Docker, on x64 or arm64. A Raspberry Pi 4 with a 64-bit system is enough. The <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md">guide</a> has the steps for Docker, Compose and Coolify. Without Docker, you can <a href="https://github.com/bharathvaj-ganesan/blood-gateway#build-it-from-source">build it from source</a>, on Linux or a Mac.</p></details>
+<details><summary>How do I update it?</summary><p>Make a backup, download the new image and start a new container. The volume and the secret stay as they are. The guide has the commands for <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md#back-up-and-restore">backups</a> and <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md#update">updates</a>.</p></details>
 <details><summary>Why is it called blood-gateway?</summary><p>It is written in <a href="https://github.com/anomalyco/blood">Blood</a>, a young programming language from Anomaly. The gateway is at version 0.1, so expect rough edges and <a href="https://github.com/bharathvaj-ganesan/blood-gateway/issues">report them</a>.</p></details>
 </div>
 </div>
