@@ -39,9 +39,6 @@ code, pre { font-family: var(--mono); font-size: .86em; }
 .skip:focus { top: 16px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* Before and after the first release: see data-released in index.html. */
-[data-released="no"] .out-now, [data-released="yes"] .not-yet { display: none !important; }
-
 .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 52px; padding: 0 26px; border-radius: 14px; border: 2px solid transparent; font-weight: 600; font-size: 18px; line-height: 1.1; text-decoration: none; transition: transform .12s, background-color .15s, color .15s; }
 .btn:active { transform: translateY(1px) scale(.985); }
 .btn-main { background: var(--red); color: #fff; }

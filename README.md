@@ -14,8 +14,6 @@ I wanted a personal AI gateway that works with the AI tools I already use, and t
 
 ## Download
 
-> The first release, v0.1.0, isn't out yet. Until it is, the line below doesn't work: [build it from source](#run-it) instead.
-
 ```sh
 curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh
 ```
@@ -34,29 +32,45 @@ To check one, put the `.sha256` file from the same release beside it and run `sh
 
 There is no version for Intel Macs, Windows, or Alpine and other musl systems. The Mac program isn't signed by an Apple developer, and Apple hasn't checked it.
 
-An installed program is called `blood-gateway`. The one you build yourself is `./blood_gateway`, as in the commands below.
-
 ## Run it
 
-To build it, you need Blood 0.0.25 and clang.
+There are two ways here. To use a container instead, see [With Docker or Coolify](#with-docker-or-coolify).
 
-```sh
-blood pkg fetch
-blood build
-```
+### Installed with one line
 
-Make a secret, once. It encrypts provider keys:
+Install `blood-gateway` with the line under [Download](#download). Make a secret, once. It encrypts provider keys:
 
 ```sh
 mkdir -p ~/.config/blood-gateway
 (umask 077; set -C; echo "GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" > ~/.config/blood-gateway/env)
 ```
 
-Then start it:
+Then start it. Its database, `blood-gateway.db`, is in the folder it starts in:
+
+```sh
+(cd ~/.config/blood-gateway; set -a; . ./env; blood-gateway serve)
+```
+
+If your shell can't find `blood-gateway`, add `~/.local/bin` to your `PATH`: `export PATH="$HOME/.local/bin:$PATH"`.
+
+### Built from source
+
+You need Blood 0.0.25 and clang.
+
+```sh
+git clone https://github.com/bharathvaj-ganesan/blood-gateway.git
+cd blood-gateway
+blood pkg fetch
+blood build
+```
+
+This makes the program `./blood_gateway`. Make a secret as above, then start it. Its database is in this folder:
 
 ```sh
 (set -a; . ~/.config/blood-gateway/env; ./blood_gateway serve)
 ```
+
+### Set it up
 
 Open `http://127.0.0.1:8080/backstage/` and sign up. The first account is an admin, and can only be made on the machine itself. After that, sign-up is closed. Then, in the panel:
 
@@ -91,11 +105,17 @@ The panel shows usage and every request, and changes keys, providers, models, ro
 | Admin | Sees and changes everything |
 | Member | Sees their own keys, and what those used and spent. Changes nothing but their password |
 
-An admin creates each key and chooses whose it is. Removing a person revokes their keys. If you forget the only admin's password, run `./blood_gateway users password NAME`.
+An admin creates each key and chooses whose it is. Removing a person revokes their keys. If you forget the only admin's password, run `blood-gateway users password NAME`.
 
 An admin adds other people on the Users page. To let them sign up themselves, start the gateway with `GATEWAY_SIGNUPS=on`. They become members, and have no key until an admin gives them one.
 
-On a server without a browser, make the first account with `./blood_gateway users create NAME --role admin`. Scripts can use the JSON API with `GATEWAY_ADMIN_TOKEN`; the panel doesn't need it.
+On a server without a browser, make the first account with `blood-gateway users create NAME --role admin`. Scripts can use the JSON API with `GATEWAY_ADMIN_TOKEN`; the panel doesn't need it.
+
+Run these commands in the folder with the database, `~/.config/blood-gateway` if you followed the steps above. If you built the program yourself, that is the folder you built it in, and the program is `./blood_gateway`.
+
+## With Docker or Coolify
+
+There is a container image for x64 and arm64, a Compose file and a template for Coolify. [Run it with Docker, Compose or Coolify](docs/docker.md) has the steps.
 
 ## What it does
 
@@ -117,7 +137,7 @@ All of it is in the panel, and a change is in use at once:
 | Users | Who may sign in, and their role |
 | Settings | Limits for new keys, how long the log is kept |
 
-To copy a setup to another machine, or keep it in Git, `./blood_gateway config export` and `config import` do the same with a file. It never contains keys. `./blood_gateway help` lists every command and environment variable.
+To copy a setup to another machine, or keep it in Git, `blood-gateway config export` and `config import` do the same with a file. It never contains keys. `blood-gateway help` lists every command and environment variable.
 
 ## Good to know
 
@@ -147,8 +167,6 @@ Compared with [tiny-ai-gateway](https://github.com/AshikNesin/tiny-ai-gateway), 
 ## The website and its pictures
 
 The site is plain files in `docs/`, without a build step. `node tools/screenshots/make.mjs` builds the gateway, fills a temporary database with invented use, and remakes the panel's pictures, `docs/panel.png`, the social card and the settings in the site's tool picker. Run it after a change to the panel. It needs Node 22.13 or later, Blood and Chrome, and leaves your own gateway alone.
-
-**When v0.1.0 is out,** change `data-released="no"` to `"yes"` at the top of `docs/index.html`, and delete the note under [Download](#download).
 
 ## License
 

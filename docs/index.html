@@ -1,7 +1,5 @@
 <!doctype html>
-<!-- WHEN v0.1.0 IS PUBLISHED: change data-released below from "no" to "yes". The page then shows the
-     install line in place of the way to build from source. Nothing else has to change. -->
-<html lang="en" data-released="no">
+<html lang="en" data-released="yes">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -50,13 +48,9 @@
 <div>
 <p class="say">One gateway for your AI tools, with a key and a budget for each.</p>
 <p class="sub">Claude Code, your editor and your family all call one address. It passes them on to OpenAI, Anthropic, Gemini, OpenRouter or any OpenAI-compatible API, and shows who spent what.</p>
-<div class="out-now">
+<div>
 <div class="line"><code tabindex="0" role="group" aria-label="Install command">curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh</code><button class="copy" type="button" hidden>Copy</button></div>
-<p class="facts"><a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/install.sh">Read the script</a> before you run it. Free and open source, MIT.<br>A Mac with Apple silicon and macOS 15 or later, or Linux on x64 or arm64.</p>
-</div>
-<div class="not-yet">
-<div class="line"><code tabindex="0" role="group" aria-label="Commands to build it">git clone https://github.com/bharathvaj-ganesan/blood-gateway &amp;&amp; cd blood-gateway &amp;&amp; blood pkg fetch &amp;&amp; blood build</code><button class="copy" type="button" hidden>Copy</button></div>
-<p class="facts">There is no release to install yet. Until then, build it with <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.25">Blood 0.0.25</a> and clang, on a Mac with Apple silicon or on Linux. Free and open source, MIT.</p>
+<p class="facts"><a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/install.sh">Read the script</a> before you run it. Free and open source, MIT.<br>For macOS 15 or later on Apple silicon, or Linux x64 or arm64 with glibc 2.28 or later.</p>
 </div>
 <div class="btns" style="margin-top:22px"><a class="btn btn-main" href="https://github.com/bharathvaj-ganesan/blood-gateway">View on GitHub</a><a class="btn btn-line" href="#film">Watch the film</a></div>
 </div>
@@ -270,20 +264,12 @@
 <section class="get" id="install">
 <div class="wrap">
 <div><h2>Install blood-gateway</h2>
-<div class="out-now">
+<div>
 <p>Paste this line into a terminal. It downloads the latest release, checks it, and puts <code>blood-gateway</code> into <code>~/.local/bin</code>.</p>
 <div class="line"><code tabindex="0" role="group" aria-label="Install command">curl -fsSL https://bharathvaj-ganesan.github.io/blood-gateway/install.sh | sh</code><button class="copy" type="button" hidden>Copy</button></div>
 <p class="facts">For a Mac with Apple silicon and macOS 15 or later, or Linux on x64 or arm64 with glibc 2.28 or later and CA certificates. It isn’t signed by an Apple developer, and Apple hasn’t checked it. The checksum finds a damaged download, but not one that was changed at its source. <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/install.sh">Read the script</a> before you run it.</p>
-<div class="btns"><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway/releases">Get the files yourself</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway">Build it from source</a></div>
-</div>
-<div class="not-yet">
-<p>There is no release yet, so for now you build it yourself. You need Blood 0.0.25 and clang.</p>
-<div class="code"><div><span>Terminal</span><button class="copy" type="button" hidden>Copy</button></div><pre tabindex="0" role="group" aria-label="Commands to build it"><code>git clone https://github.com/bharathvaj-ganesan/blood-gateway
-cd blood-gateway
-blood pkg fetch
-blood build</code></pre></div>
-<p class="facts">This makes the program <code>./blood_gateway</code>. Builds are checked on a Mac with Apple silicon and on Linux. The first release will have files for both, and one line to install them.</p>
-<div class="btns"><a class="btn btn-line" href="https://github.com/anomalyco/blood/releases/tag/v0.0.25">Get Blood 0.0.25</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway#run-it">Read the steps</a></div>
+<p class="facts">It also runs <a href="https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md">with Docker and Coolify</a>.</p>
+<div class="btns"><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway/releases">Get the files yourself</a><a class="btn btn-line" href="https://github.com/bharathvaj-ganesan/blood-gateway#built-from-source">Build it from source</a></div>
 </div>
 </div>
 <div><h3>Then set it up</h3>

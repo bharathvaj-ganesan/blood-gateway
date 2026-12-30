@@ -1,8 +1,8 @@
 # Run it with Docker, Compose or Coolify
 
-> Version 0.1.0 isn't out yet, so there is no image to download from `ghcr.io/bharathvaj-ganesan/blood-gateway`. Until then, build it: every section says how. Building needs about 3 GB of disk space and a few minutes.
-
 The image is for x86-64 and 64-bit ARM, such as a Raspberry Pi 4 with a 64-bit system. It runs as user 65532, without root. Everything it stores is in the volume at `/data`.
+
+You can download it from `ghcr.io/bharathvaj-ganesan/blood-gateway`, or build it yourself: every section says how. Building needs about 3 GB of disk space and a few minutes.
 
 - [Compose](#compose)
 - [Docker without Compose](#docker-without-compose)
@@ -33,8 +33,8 @@ The image is for x86-64 and 64-bit ARM, such as a Raspberry Pi 4 with a 64-bit s
 3. Start it:
 
    ```sh
-   docker compose up -d --build   # until 0.1.0 is out: builds the image here
-   docker compose up -d           # after that: downloads it
+   docker compose up -d           # downloads the image
+   docker compose up -d --build   # or builds it here
    ```
 
 4. Make the first account. It is an admin, and the command prints its password once:
@@ -56,20 +56,20 @@ If you forget it, `docker compose exec gateway blood-gateway users password YOUR
 ## Docker without Compose
 
 ```sh
-docker build -t blood-gateway https://github.com/bharathvaj-ganesan/blood-gateway.git
-```
-
-Once 0.1.0 is out you can skip that and write `ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0` for `blood-gateway` at the end of the next command.
-
-```sh
 (umask 077; set -C; echo "GATEWAY_SECRET_KEY=$(openssl rand -base64 32)" > blood-gateway.env)
 
 docker run -d --name blood-gateway --restart unless-stopped --stop-timeout 35 \
   --env-file blood-gateway.env -p 127.0.0.1:8080:8080 -v blood-gateway:/data \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  blood-gateway
+  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0
 
 docker exec blood-gateway blood-gateway users create YOUR-NAME --role admin
+```
+
+To build the image yourself, run this first, and write `blood-gateway` for `ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0` above:
+
+```sh
+docker build -t blood-gateway https://github.com/bharathvaj-ganesan/blood-gateway.git
 ```
 
 Don't leave out `--env-file`. The gateway would start without a secret, but could not store provider keys.
@@ -78,7 +78,7 @@ Don't leave out `-v` either, or the data goes into a volume without a name that 
 
 ## Coolify
 
-The template is [`deploy/coolify/blood-gateway.yaml`](../deploy/coolify/blood-gateway.yaml). It isn't in Coolify's own list of services, so you paste it. It needs the published image, so it works **once 0.1.0 is out**.
+The template is [`deploy/coolify/blood-gateway.yaml`](../deploy/coolify/blood-gateway.yaml). It isn't in Coolify's own list of services, so you paste it. It downloads the published image.
 
 1. In your project, choose **+ New**, then **Docker Compose Empty**. Paste the template and save.
 2. Open the settings of the `gateway` service and set its domain with `https://` and the port of the container: `https://ai.example.com:8080`. The port is not part of the address people use. The domain that Coolify makes up starts with `http://`, and passwords would travel in the clear.
@@ -95,7 +95,7 @@ Coolify makes the secret, `SERVICE_REALBASE64_32_SECRETKEY`, on the first save. 
 
 Leave out `ports:`. Coolify's proxy reaches the container without it, and an open port would go around TLS.
 
-**Before 0.1.0 is out**, let Coolify build it. Choose **+ New**, **Public Repository**, this repository, and the build pack **Dockerfile**. Set the exposed port to `8080` and an `https://` domain. Under **Persistent Storage**, add a volume with the destination `/data`. Add the environment variable `GATEWAY_SECRET_KEY`, with what `openssl rand -base64 32` prints. Then deploy, and go on with step 4.
+**To build it yourself**, leave out the template. Choose **+ New**, **Public Repository**, this repository, and the build pack **Dockerfile**. Set the exposed port to `8080` and an `https://` domain. Under **Persistent Storage**, add a volume with the destination `/data`. Add the environment variable `GATEWAY_SECRET_KEY`, with what `openssl rand -base64 32` prints. Then deploy, and go on with step 4.
 
 We tested the template with the parser and proxy settings of Coolify 4.7.13, but not yet on a Coolify server. That goes for building it there, too.
 
@@ -129,8 +129,8 @@ Make a backup first, then:
 
 ```sh
 git pull
-docker compose up -d --build                          # if you build it
 docker compose pull && docker compose up -d           # if you download it
+docker compose up -d --build                          # if you build it
 ```
 
 To stay on one version, set `BLOOD_GATEWAY_VERSION=0.1.0` in `.env`. In Coolify, change the version after `blood-gateway:` in the Compose file and deploy.
