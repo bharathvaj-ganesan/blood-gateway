@@ -26,17 +26,15 @@ The first version. blood-gateway is a small AI gateway for one person, a family 
 - An admin can add provider keys, which are encrypted with `GATEWAY_SECRET_KEY`. Keys in environment variables work too.
 - The Connect page has the steps for Claude Code, Codex, OpenCode, pi, Cline and others. Members see only the models that their own keys may use.
 
-### What others learn about your setup
+### Errors, and what others learn about your setup
 
-- Only an admin sees why a provider failed. Clients and members are told what happened, without internal addresses or the parts of keys, organizations and projects that providers like to quote.
+- Clients and members get general messages, such as "could not connect to the provider". Internal addresses, and the parts of keys, organizations and projects that providers like to quote, are left out. Admins see the whole message with the request.
+- When a provider refuses the gateway's own key, the client gets a 502, so that it doesn't doubt its own key. This also holds for a provider's own API under `/{provider}/`.
 - Without a key, nobody can find out which providers you have.
 
-### If you built it from source before 0.1.0
+### Containers
 
-- A busy gateway closed idle connections without a word, and a client that was just sending its next request got `ECONNRESET`. That no longer happens.
-- When a provider refuses the gateway's own key, a request to the provider's own API under `/{provider}/` gets a 502, no longer the provider's 401.
-- `/backstage/api/` and `/backstage/metrics` answer 401 `not authorized` in some cases that were a 403 with a reason.
-- The response headers `openai-organization`, `openai-project` and `anthropic-organization-id` are no longer passed on.
+- A container image for x64 and arm64 Linux, a Compose file and a template for Coolify. [How to use them](https://github.com/bharathvaj-ganesan/blood-gateway/blob/main/docs/docker.md).
 
 ### Know before you use it
 
