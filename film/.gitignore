@@ -1,0 +1,7 @@
+.build/
+.hyperframes/
+node_modules/
+renders/
+# Pictures of the panel: tools/capture.mjs makes them again.
+shots/*
+!shots/README.md

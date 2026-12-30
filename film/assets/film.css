@@ -1,0 +1,27 @@
+@font-face { font-family: "Familjen"; src: url("fonts/FamiljenGrotesk.woff2") format("woff2"); font-weight: 400 700; }
+@font-face { font-family: "Film Mono"; src: url("fonts/JetBrainsMono.woff2") format("woff2"); font-weight: 100 800; }
+/* The logo's red, and the panel's own paper and ink. */
+:root { --red: #D2301C; --paper: #F7F6F5; --ink: #1B1918; --night: #121110; --dim: #69625E; }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; background: var(--paper); }
+#root { position: relative; width: 1920px; height: 1080px; overflow: hidden; font-family: "Familjen"; font-weight: 700; color: var(--ink); }
+.scene { position: absolute; inset: 0; overflow: hidden; visibility: hidden; }
+.on-dark { color: #fff; }
+
+/* A line that comes up from behind an edge. */
+.line { position: absolute; overflow: hidden; white-space: nowrap; letter-spacing: -.03em; line-height: 1.08; padding: 0 .06em .12em 0; }
+.line > span { display: inline-block; }
+
+/* The panel: pictures in a window, moved like a camera would. */
+.win { position: absolute; overflow: hidden; border-radius: 26px; background: var(--paper); box-shadow: 0 30px 80px rgba(0, 0, 0, .28); }
+.cam { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.cam img { position: absolute; left: 0; top: 0; display: block; }
+.pointer { z-index: 90; position: absolute; left: 0; top: 0; width: 20px; height: 28px; overflow: visible; }
+.ring { z-index: 80; position: absolute; left: 0; top: 0; width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%; border: 3px solid var(--red); opacity: 0; }
+
+/* A key: the shape of the logo's doorway. */
+.tag { position: absolute; width: 300px; height: 488px; border-radius: 150px 150px 0 0; background: #fff; border: 5px solid var(--ink); text-align: center; }
+.tag i { position: absolute; left: 50%; top: 44px; width: 52px; height: 52px; margin-left: -26px; border-radius: 50%; border: 5px solid var(--ink); background: var(--paper); }
+.tag b { position: absolute; left: 0; right: 0; bottom: 118px; font-size: 45px; letter-spacing: -.02em; }
+.tag code { position: absolute; left: 0; right: 0; bottom: 44px; font: 700 40px "Film Mono"; color: var(--red); letter-spacing: -.03em; }
+.mono { font-family: "Film Mono"; font-weight: 700; letter-spacing: -.03em; }
