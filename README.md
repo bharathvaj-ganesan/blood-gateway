@@ -1,6 +1,6 @@
 ![One gateway for every AI model. The name blood-gateway glows in front of a gate and stands in a red pool, next to a white pixel drop that holds a key.](docs/banner.png)
 
-# blood-gateway
+# BloodGateway
 
 A 7.4 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-compatible API. Your apps get their own keys, limits and budgets, and the provider keys stay in one place. Written in [Blood](https://github.com/anomalyco/blood).
 
