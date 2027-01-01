@@ -182,9 +182,12 @@ priv fn Room.admit(mut room: Room, gw: Gateway, move order: Order) needs { Io } 
     match move errand {
         .Pause { until } => room.put(i, Seat { flight: move flight, stage: .Paused, due: std.num.min(until, now + CHECK_NS), wake_at: until }),
         .Ask { request } => {
-            let ticket = room.core.submit_open(move request, now)
-            room.asked.insert(key_of(ticket.slot, ticket.gen), i)
-            room.put(i, Seat { flight: move flight, stage: .Asked, due: now + CHECK_NS, ticket })
+            let s = Seat { flight: move flight, stage: .Asked, due: now + CHECK_NS }
+            try {
+                s.ticket = room.core.submit_open(move request, now)?
+                room.asked.insert(key_of(s.ticket.slot, s.ticket.gen), i)
+                room.put(i, move s)
+            } catch { e => room.settle_turn(gw, i, move s, .Leave { landing: .Failed { failure: transport_failure(e) } }) }
         },
     }
 }
@@ -252,7 +255,8 @@ priv fn Room.on_event(mut room: Room, gw: Gateway, move ev: http.ReactorEvent) n
 
 /// Ends the connection to the provider at once.
 priv fn Room.close_body(mut room: Room, move body: http.BodyHandle) needs { Io } {
-    let _ = room.core.submit_close(move body, true, std.sys.Clock.now())
+    // It refuses only a body that is closed already.
+    let _ = try { let _ = room.core.submit_close(move body, .Abort, std.sys.Clock.now())?; true } catch { _ => false }
 }
 
 priv fn Seat.heard(mut s: Seat, gw: Gateway, data: [u8], done: bool) -> Progress needs { Io } {
@@ -308,12 +312,13 @@ priv fn Room.go_on(mut room: Room, mut s: Seat) -> Turn needs { Io } {
     }
     s.stage = .Reading
     s.due = now + CHECK_NS
-    let asked = match s.body { .Some(b) => room.core.submit_read(b, READ_BYTES_AT_ONCE, now), .None => Result<(), http.ClientError>.Ok(()) }
-    if asked is .Err(e) {
+    try {
+        if s.body is .Some(b) { room.core.submit_read(b, READ_BYTES_AT_ONCE, now)? }
+        .Stay
+    } catch { e => {
         let progress = s.lost(transport_failure(e))
-        return room.after(mut s, move progress)
-    }
-    .Stay
+        room.after(mut s, move progress)
+    } }
 }
 
 /// Looks at every seat that is due.

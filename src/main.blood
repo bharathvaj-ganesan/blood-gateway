@@ -45,7 +45,7 @@ priv struct Complaint { message: str }
 priv fn complain(message: str) -> Complaint { Complaint { message: message.clone() } }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
         let args: Vec<str> = []
         let i: u64 = 0
         while std.sys.Env.arg(i) is .Some(a) { args.push(a); i += 1 }

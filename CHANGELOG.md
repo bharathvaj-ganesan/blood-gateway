@@ -2,6 +2,12 @@
 
 This file lists what changes in each version of blood-gateway. The version numbers match those on [GitHub Releases](https://github.com/bharathvaj-ganesan/blood-gateway/releases).
 
+## Unreleased
+
+- Built with [Blood](https://github.com/anomalyco/blood) 0.0.30 instead of 0.0.25. The gateway works as before. Your database, accounts, keys and settings stay as they are, and 0.1.0 can still open the database afterwards.
+- The program is about 10% smaller: 6.7 MB instead of 7.5 MB in the image for arm64.
+- To build it from source, you need Blood 0.0.30 and clang 18 or later, or Apple's clang 17 or later.
+
 ## 0.1.0 (2026-12-30)
 
 The first version. blood-gateway is a small AI gateway for one person, a family or a small team: one program and one SQLite file. It comes as one Docker image for Linux, on x64 and arm64: `ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0`.
