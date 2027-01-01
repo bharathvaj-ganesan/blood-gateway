@@ -102,6 +102,7 @@ const steps = {
     assert.equal(program("blood-gateway", "users", "list"), "");
   },
   async "a command in the container makes the first admin, and prints the password only there"() {
+    assert.match(compose("logs", "gateway"), /or run: blood-gateway users create NAME --role admin$/m);
     password = program("blood-gateway", "users", "create", "boss", "--role", "admin");
     assert.match(password, /^\w{20}$/);
     await sleep(1500);

@@ -1,6 +1,6 @@
 # Run it with Docker, Compose or Coolify
 
-The image is `ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0`. It is for Linux on x86-64 and 64-bit ARM, such as a Raspberry Pi 4 with a 64-bit system. It runs as user 65532, without root. Everything it stores is in the volume at `/data`.
+The image is `ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1`. It is for Linux on x86-64 and 64-bit ARM, such as a Raspberry Pi 4 with a 64-bit system. It runs as user 65532, without root. Everything it stores is in the volume at `/data`.
 
 - [Compose](#compose)
 - [Docker without Compose](#docker-without-compose)
@@ -60,7 +60,7 @@ If you forget it, `docker compose exec gateway blood-gateway users password YOUR
 docker run -d --name blood-gateway --restart unless-stopped --stop-timeout 35 \
   --env-file blood-gateway.env -p 127.0.0.1:8080:8080 -v blood-gateway:/data \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0
+  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1
 
 docker exec blood-gateway blood-gateway users create YOUR-NAME --role admin
 ```
@@ -119,13 +119,13 @@ Without Compose, the same goes like this:
 
 ```sh
 docker stop blood-gateway
-(umask 077; docker run --rm --volumes-from blood-gateway --entrypoint tar ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0 -czf - -C /data . > backup.tar.gz)
+(umask 077; docker run --rm --volumes-from blood-gateway --entrypoint tar ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1 -czf - -C /data . > backup.tar.gz)
 docker start blood-gateway
 ```
 
 ```sh
 docker stop blood-gateway
-docker run --rm -i --volumes-from blood-gateway --entrypoint sh ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0 -c 'rm -f /data/* && tar -xzf - -C /data' < backup.tar.gz
+docker run --rm -i --volumes-from blood-gateway --entrypoint sh ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1 -c 'rm -f /data/* && tar -xzf - -C /data' < backup.tar.gz
 docker start blood-gateway
 ```
 
@@ -143,7 +143,7 @@ docker compose pull
 docker compose up -d
 ```
 
-That takes the newest version. To stay on one, set `BLOOD_GATEWAY_VERSION=0.1.0` in `.env`.
+That takes the newest version. To stay on one, set `BLOOD_GATEWAY_VERSION=0.1.1` in `.env`.
 
 Without Compose, remove the container and start a new one. The volume and the secret stay:
 

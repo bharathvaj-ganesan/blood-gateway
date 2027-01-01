@@ -1,28 +1,28 @@
 /// The command line.
 namespace blood_gateway
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
-priv const HELP: str = r#"blood-gateway: one API in front of OpenAI, Anthropic, Gemini and compatible providers
+priv const ABOUT: str = "blood-gateway: one API in front of OpenAI, Anthropic, Gemini and compatible providers"
 
-  blood-gateway serve                      run the gateway
-  blood-gateway keys create NAME [options] make a key for a client; it is shown once
+priv const HELP: str = r#"  serve                      run the gateway
+  keys create NAME [options] make a key for a client; it is shown once
       --models a,b       models it may use (names, provider/*); default: all
       --budget DOLLARS   monthly budget
       --rpm N  --tpm N   requests and tokens per minute
       --concurrency N    requests at the same time
       --expires DATE     such as 2027-01-31
       --user NAME        whose key it is; they see it in the panel
-  blood-gateway keys list
-  blood-gateway keys revoke ID
-  blood-gateway users create NAME [--role admin|member]
-                                           make an account for the panel, with a new password
-  blood-gateway users list
-  blood-gateway users password NAME        give someone a new password
-  blood-gateway users remove NAME          remove an account and revoke its keys
-  blood-gateway config export              print the configuration
-  blood-gateway config import FILE         check FILE and use it
-  blood-gateway config check FILE          only check FILE
+  keys list
+  keys revoke ID
+  users create NAME [--role admin|member]
+                             make an account for the panel, with a new password
+  users list
+  users password NAME        give someone a new password
+  users remove NAME          remove an account and revoke its keys
+  config export              print the configuration
+  config import FILE         check FILE and use it
+  config check FILE          only check FILE
 
 Environment:
   GATEWAY_ADDR         address to listen on (default 127.0.0.1:8080)
@@ -43,6 +43,15 @@ Environment:
 priv struct Complaint { message: str }
 
 priv fn complain(message: str) -> Complaint { Complaint { message: message.clone() } }
+
+/// The name this program was started with, for the commands it tells people to run. In the image that
+/// is blood-gateway, and after a build from source ./blood_gateway.
+priv fn program() -> str needs { std.sys.Env } {
+    let name = (std.sys.Env.arg0_bytes() ?? return "blood-gateway").into_str_lossy()
+    if name.is_empty() { "blood-gateway" } else { name }
+}
+
+priv fn help() -> str needs { std.sys.Env } { "$ABOUT\n\nusage: ${program()} COMMAND\n\n$HELP" }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
@@ -92,7 +101,7 @@ priv fn command(args: Vec<str>)
         "keys revoke" => {
             let db = open_store(path)?
             defer bsqlite.Database.close(move db)
-            if !revoke_key(mut db, arg(args, 2))? { fail complain("no key with the id ${quoted(arg(args, 2))}; see: blood-gateway keys list") }
+            if !revoke_key(mut db, arg(args, 2))? { fail complain("no key with the id ${quoted(arg(args, 2))}; see: ${program()} keys list") }
             std.sys.Stdio.eprintln("revoked; a running gateway notices within about a second")
         },
         "users create" => {
@@ -152,15 +161,15 @@ priv fn command(args: Vec<str>)
             std.sys.Stdio.eprintln("imported; a running gateway uses it within about a second")
         },
         "version" | "--version" => std.sys.Stdio.write_out("blood-gateway $VERSION\n")?,
-        "help" | "--help" | "-h" => std.sys.Stdio.write_out(HELP)?,
-        "" => std.sys.Stdio.write_out(HELP)?,
-        other => fail complain("unknown command ${quoted(other)}; see: blood-gateway help"),
+        "help" | "--help" | "-h" => std.sys.Stdio.write_out(help())?,
+        "" => std.sys.Stdio.write_out(help())?,
+        other => fail complain("unknown command ${quoted(other)}; see: ${program()} help"),
     }
 }
 
-priv fn find_user(mut db: bsqlite.Database, name: str) -> User needs { std.sys.Fs } fails { Complaint, bsqlite.Error } {
+priv fn find_user(mut db: bsqlite.Database, name: str) -> User needs { std.sys.Fs, std.sys.Env } fails { Complaint, bsqlite.Error } {
     for u in read_users(mut db)? { if u.name == ascii_lower(name) { return u.clone() } }
-    fail complain("no account with the name ${quoted(name)}; see: blood-gateway users list")
+    fail complain("no account with the name ${quoted(name)}; see: ${program()} users list")
 }
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Complaint } {
@@ -175,9 +184,9 @@ priv fn whole(flag: str, value: str) -> u64 fails { Complaint } {
     n
 }
 
-priv fn read_flags(args: Vec<str>) -> KeyRequest fails { Complaint } {
+priv fn read_flags(args: Vec<str>) -> KeyRequest needs { std.sys.Env } fails { Complaint } {
     let q = KeyRequest { name: arg(args, 2) }
-    if q.name.starts_with("--") { fail complain("name the key first: blood-gateway keys create NAME") }
+    if q.name.starts_with("--") { fail complain("name the key first: ${program()} keys create NAME") }
     let i: u64 = 3
     while i < args.len() {
         let flag = args[i].clone()
@@ -197,7 +206,7 @@ priv fn read_flags(args: Vec<str>) -> KeyRequest fails { Complaint } {
             "--concurrency" => q.limits.concurrency = whole(flag, value)?,
             "--expires" => q.expires = value,
             "--user" => q.user = value,
-            _ => fail complain("unknown option $flag; see: blood-gateway help"),
+            _ => fail complain("unknown option $flag; see: ${program()} help"),
         }
         i += 2
     }
@@ -223,7 +232,7 @@ priv fn openable(most: u64) -> u64 needs { std.sys.Fs } {
 }
 
 priv fn run_server(env: Vec<(str, str)>, path: str)
-    needs { Io, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    needs { Io, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { Complaint, ConfigError, std.sys.IoError, bsqlite.Error } {
     let given = env_value(env, "GATEWAY_ADDR")
     let addr = try { std.sys.SocketAddr.parse(if given.is_empty() { "127.0.0.1:8080" } else { given })? } catch {
@@ -262,9 +271,9 @@ priv fn run_server(env: Vec<(str, str)>, path: str)
     let ready: Vec<str> = []
     for i in 0..snapshot.config.providers.len() { if snapshot.config.providers[i].problem.is_empty() { ready.push(snapshot.config.providers[i].name.clone()) } }
     std.sys.Stdio.eprintln(if ready.len() > 0 { "providers: ${std.text.join(ready, ", ")}" } else { "no provider has a key yet; add one in the panel, or set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY" })
-    if snapshot.keys.len() == 0 { std.sys.Stdio.eprintln("no client keys yet; make one with: blood-gateway keys create NAME") }
+    if snapshot.keys.len() == 0 { std.sys.Stdio.eprintln("no client keys yet; make one with: ${program()} keys create NAME") }
     let options = Options {
-        addr, db_path: path.clone(), admin_token: env_value(env, "GATEWAY_ADMIN_TOKEN"), signups, secret_key, env: env.clone(), workers, connections,
+        addr, program: program(), db_path: path.clone(), admin_token: env_value(env, "GATEWAY_ADMIN_TOKEN"), signups, secret_key, env: env.clone(), workers, connections,
         catalog: env_value(env, "GATEWAY_PRICES") != "off",
     }
     let gw = Gateway.new(move options, move snapshot, move live, move prices, move db)

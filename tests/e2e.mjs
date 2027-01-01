@@ -1,6 +1,6 @@
 // End-to-end tests: the real binary against a mock provider. Needs Node 20 or later, no packages.
 //   node tests/e2e.mjs ./blood_gateway
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -166,9 +166,19 @@ const rowOf = async id => until("the log row", async () => (await (await admin("
 cli("config", "import", join(dir, "config.json"));
 const KEY = cli("keys", "create", "main");
 await start();
+const firstLog = log;
 COOKIE = (await submit("signup", { username: "boss", password: "boss password" })).headers.get("set-cookie").split(";")[0];
 
 const tests = {
+  "the commands it tells people to run have the name it was started with"() {
+    assert.ok(firstLog.includes(`or run: ${BIN} users create NAME --role admin\n`), firstLog);
+    // As in the image.
+    const named = args => spawnSync(BIN, args, { argv0: "blood-gateway", encoding: "utf8", env });
+    assert.match(named(["keys", "revoke", "nope"]).stderr, /see: blood-gateway keys list\n$/);
+    assert.match(named(["nonsense"]).stderr, /see: blood-gateway help\n$/);
+    assert.match(named(["help"]).stdout, /^usage: blood-gateway COMMAND$/m);
+    assert.ok(cli("help").includes(`usage: ${BIN} COMMAND`));
+  },
   async "keys are needed, and mistakes are explained"() {
     let r = await post("/v1/chat/completions", ask("oai/ok"), "bgw_nope");
     assert.equal(r.status, 401);

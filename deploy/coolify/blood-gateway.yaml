@@ -9,7 +9,7 @@
 #   blood-gateway users create YOUR-NAME --role admin
 services:
   gateway:
-    image: ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0
+    image: ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1
     environment:
       - SERVICE_URL_GATEWAY_8080
       - GATEWAY_SECRET_KEY=${SERVICE_REALBASE64_32_SECRETKEY} # Encrypts the provider keys. Made once and kept, so keep a copy with your backups

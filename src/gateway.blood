@@ -10,6 +10,8 @@ pub struct Snapshot {
 
 pub struct Options {
     pub addr: std.sys.SocketAddr,
+    /// The name the program was started with.
+    pub program: str,
     pub db_path: str,
     pub admin_token: str,
     /// Whether people may make their own account, as members, once there is an admin.

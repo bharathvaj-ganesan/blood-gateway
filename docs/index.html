@@ -48,7 +48,7 @@
 <div>
 <p class="say">One gateway for your AI tools, with a key and a budget for each.</p>
 <p class="sub">Claude Code, your editor and your family all call one address. It passes them on to OpenAI, Anthropic, Gemini, OpenRouter or any OpenAI-compatible API, and shows who spent what.</p>
-<div class="line"><code tabindex="0" role="group" aria-label="Command to download the image">docker pull ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0</code><button class="copy" type="button" hidden>Copy</button></div>
+<div class="line"><code tabindex="0" role="group" aria-label="Command to download the image">docker pull ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1</code><button class="copy" type="button" hidden>Copy</button></div>
 <p class="facts">This downloads the image. Then <a href="#install">start it with three commands</a>.<br>For Docker on Linux, x64 or arm64. Free and open source, MIT.</p>
 <div class="btns" style="margin-top:22px"><a class="btn btn-main" href="https://github.com/bharathvaj-ganesan/blood-gateway">View on GitHub</a><a class="btn btn-line" href="#film">Watch the film</a></div>
 </div>
@@ -270,7 +270,7 @@
 docker run -d --name blood-gateway --restart unless-stopped --stop-timeout 35 \
   --env-file blood-gateway.env -p 127.0.0.1:8080:8080 -v blood-gateway:/data \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0
+  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1
 
 docker exec blood-gateway blood-gateway users create admin --role admin</code></pre></div>
 <p class="facts">For x64 and 64-bit ARM, such as a Raspberry Pi 4 with a 64-bit system. Keep a copy of <code>blood-gateway.env</code>: without the secret in it, you have to add your provider keys again.</p>
