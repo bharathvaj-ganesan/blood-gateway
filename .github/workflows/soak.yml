@@ -1,0 +1,35 @@
+# Sends 80,000 requests over TLS through the gateway and looks for leaks. It takes minutes, so it runs
+# by hand, and for changes to what could leak.
+name: soak
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [".github/workflows/soak.yml", "package.lock", "src/loops.blood", "tests/tls-soak.mjs"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.30
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: blood pkg fetch
+      - run: blood build
+      # The test trusts a CA of its own, in a mount namespace that only it sees.
+      - run: sudo unshare --mount node tests/tls-soak.mjs ./blood_gateway
