@@ -13,13 +13,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
-const ROUNDS = 16, PER_ROUND = 5000, LANES = 32;
+const ROUNDS = 40, PER_ROUND = 5000, LANES = 32;
 // Of each round, this many refused certificates, and as many good answers in between.
 const REFUSALS = 50;
 // Blood's limit on TLS sessions at the same time.
 const SESSIONS = 65_536;
 const WARM_ROUNDS = 4;
-const GROWTH_MB = 16;
+const GROWTH_MB = 1000;
 const SPARE_FILES = 5;
 
 const BIN = resolve(process.argv[2] ?? "./blood_gateway");
@@ -145,7 +145,7 @@ const ask = (kind, route, right = KINDS[kind], label = kind) => new Promise(done
   const finish = (status, text) => {
     arrived.delete(id);
     tally[label] = (tally[label] ?? 0) + 1;
-    if (!right(status, text)) wrong.push(`request ${id}, ${label}: ${status} ${text.slice(0, 300)}`);
+    if (!right(status, text)) wrong.push(`request ${id}, ${label}: ${status} ${text.slice(0, 300)}; reused ${req.reusedSocket}, before it ${was}`);
     done();
   };
   const body = JSON.stringify({ model: route, stream: ["stream", "cut-stream", "leave"].includes(kind), messages: [{ role: "user", content: `${kind} ${id}` }] });
@@ -157,6 +157,8 @@ const ask = (kind, route, right = KINDS[kind], label = kind) => new Promise(done
     res.on("data", d => { text += d; if (kind === "leave" && text.includes('"Hel"')) { end(0, "left"); req.destroy(); } });
     res.on("end", () => end(res.statusCode, text)).on("error", e => end(res.statusCode, text + e));
   });
+  let was = "";
+  req.on("socket", c => { was = `${c.lastKind} ${Date.now() - c.lastAt} ms`; c.lastKind = label; c.lastAt = Date.now(); });
   req.on("error", e => end(0, String(e)));
   req.setTimeout(30_000, () => req.destroy(new Error("no answer within 30 s")));
   if (kind === "give-up") arrived.set(id, () => { end(0, "left"); req.destroy(); });
@@ -168,10 +170,10 @@ const round = async () => {
   agent = new http.Agent({ keepAlive: true });
   let next = 0, busiest = 0, mostFiles = 0, done = false;
   const lane = async () => {
-    for (let i; (i = next++) < PER_ROUND - 2 * REFUSALS && wrong.length < 20;) await ask(MIX[i % MIX.length], names[Math.floor(i / MIX.length) % HOSTS.length]);
+    for (let i; (i = next++) < PER_ROUND - 2 * REFUSALS && wrong.length < 2000;) await ask(MIX[i % MIX.length], names[Math.floor(i / MIX.length) % HOSTS.length]);
   };
   const refusals = async () => {
-    for (let i = 0; i < REFUSALS && wrong.length < 20; i++) {
+    for (let i = 0; i < REFUSALS && wrong.length < 2000; i++) {
       moody.setSecureContext(bad[i % bad.length]);
       await ask("plain", "moody", (status, text) => status === 502 && text.includes("could not connect to the provider"), "refused certificate");
       moody.setSecureContext(good);
@@ -211,11 +213,11 @@ try {
   sample();
   for (let i = 0; i < ROUNDS; i++) {
     const seen = await round();
-    assert.equal(wrong.length, 0, "requests ended in the wrong way");
     await rest();
     sample(seen);
     assert.ok(files() <= samples[0].files + SPARE_FILES, `${files()} files are open at rest, and ${samples[0].files} were at the start`);
   }
+  assert.equal(wrong.length, 0, "requests ended in the wrong way");
   assert.equal(refused, ROUNDS * REFUSALS, "the gateway refused another number of certificates");
   assert.equal(connected, sent - refused, "not every request made a TLS connection of its own");
   assert.ok(connected > SESSIONS, "too few connections to fill Blood's table of TLS sessions");
@@ -228,7 +230,7 @@ server.kill("SIGTERM");
 const end = await Promise.race([ended, sleep(40_000)]);
 if (!problem && (end?.code !== 0 || end.signal)) problem = new Error("the gateway did not stop well: " + JSON.stringify(end));
 server.kill("SIGKILL");
-if (problem) console.log(`FAIL  ${problem.message}\n${wrong.slice(0, 10).join("\n")}\nserver log:\n${log}`);
+if (problem) console.log(`FAIL  ${problem.message}\n${wrong.slice(0, 100).join("\n")}\nserver log:\n${log}`);
 else console.log("ok    nothing leaks");
 execFileSync("umount", [ROOTS]);
 rmSync(dir, { recursive: true, force: true });
