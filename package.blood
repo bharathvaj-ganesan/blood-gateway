@@ -2,7 +2,7 @@
 /// retries and fallbacks. See README.md.
 Package {
     name: "blood-gateway"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "blood_gateway.main"
     deps: [

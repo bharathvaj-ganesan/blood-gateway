@@ -157,7 +157,7 @@ priv fn accept_loop(gw: Gateway, signals: std.sys.SignalWatcher) needs { Io, std
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("listening on http://${gw.options.addr.text()}")
     // Said here, because the panel tells strangers nothing about it.
-    if !gw.has_users() { std.sys.Stdio.eprintln("no account yet: open /backstage/ on this machine, or run: blood_gateway users create NAME --role admin") }
+    if !gw.has_users() { std.sys.Stdio.eprintln("no account yet: open /backstage/ on this machine, or run: ${gw.options.program} users create NAME --role admin") }
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?

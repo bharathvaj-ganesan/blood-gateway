@@ -27,7 +27,7 @@ You need [Docker](https://docs.docker.com/engine/install/) on Linux, on x64 or 6
 docker run -d --name blood-gateway --restart unless-stopped --stop-timeout 35 \
   --env-file blood-gateway.env -p 127.0.0.1:8080:8080 -v blood-gateway:/data \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0
+  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1
 
 docker exec blood-gateway blood-gateway users create admin --role admin
 ```
@@ -108,7 +108,7 @@ To copy a setup to another machine, or keep it in Git, export it to a file and i
 ```sh
 docker exec blood-gateway blood-gateway config export > config.json
 docker run --rm -v blood-gateway:/data -v "$PWD/config.json:/config.json:ro" \
-  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.0 config import /config.json
+  ghcr.io/bharathvaj-ganesan/blood-gateway:0.1.1 config import /config.json
 ```
 
 `docker exec blood-gateway blood-gateway help` lists every command and environment variable.
