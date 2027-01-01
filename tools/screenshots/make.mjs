@@ -7,7 +7,7 @@
 // headless Chrome, light and dark. Then it stops both and deletes the folder. It reads none of your
 // GATEWAY_ settings, keys or databases, and nothing in it calls a provider.
 //
-// Needs Node 22.13 or later, Blood 0.0.25 (unless --binary is given) and Chrome or Chromium
+// Needs Node 22.13 or later, Blood 0.0.30 (unless --binary is given) and Chrome or Chromium
 // (CHROME=/path/to/it if it is not found). No packages.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -39,7 +39,7 @@ const start = (command, args, options) => {
 
 function build() {
   const blood = ["blood", join(homedir(), ".blood/bin/blood")].find(b => { try { execFileSync(b, ["--version"], { stdio: "ignore" }); return true; } catch { return false; } });
-  if (!blood) throw new Error("Blood was not found. Install Blood 0.0.25, or name a gateway you have: --binary ./blood_gateway");
+  if (!blood) throw new Error("Blood was not found. Install Blood 0.0.30, or name a gateway you have: --binary ./blood_gateway");
   // Built next to the database and not in the source folder, where a gateway may be running.
   const binary = join(dir, "blood_gateway");
   console.log("building the gateway");

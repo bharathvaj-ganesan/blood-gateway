@@ -4,7 +4,7 @@
 
 [![Written in Blood](https://awesome-blood.com/badges/written-in-blood.svg)](https://awesome-blood.com/)
 
-A 7.4 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-compatible API. Your apps get their own keys, limits and budgets, and the provider keys stay in one place. Written in [Blood](https://github.com/anomalyco/blood).
+A 6.7 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-compatible API. Your apps get their own keys, limits and budgets, and the provider keys stay in one place. Written in [Blood](https://github.com/anomalyco/blood).
 
 [![Watch the film](docs/media/film.jpg)](https://bharathvaj-ganesan.github.io/blood-gateway/media/film.mp4)
 
@@ -115,7 +115,7 @@ docker run --rm -v blood-gateway:/data -v "$PWD/config.json:/config.json:ro" \
 
 ## Build it from source
 
-This works on Linux, and on a Mac with Apple silicon and macOS 15 or later. You need [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and clang.
+This works on Linux, and on a Mac with Apple silicon and macOS 15 or later. You need [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and clang 18 or later, or Apple's clang 17 or later.
 
 ```sh
 git clone https://github.com/bharathvaj-ganesan/blood-gateway.git

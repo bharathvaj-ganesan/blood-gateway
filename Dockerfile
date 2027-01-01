@@ -6,10 +6,10 @@ FROM almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e02697
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN dnf install -y -q binutils clang git-core lld && dnf clean all
 
-ENV BLOOD_VERSION=0.0.25
+ENV BLOOD_VERSION=0.0.30
 RUN case "$(uname -m)" in \
-      x86_64) platform=linux-x86_64 sum=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;; \
-      aarch64) platform=linux-arm64 sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;; \
+      x86_64) platform=linux-x86_64 sum=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab ;; \
+      aarch64) platform=linux-arm64 sum=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387 ;; \
       *) echo "Blood has no compiler for $(uname -m)" >&2; exit 1 ;; \
     esac; \
     curl -fsSL --retry 3 -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-$platform.tar.gz"; \

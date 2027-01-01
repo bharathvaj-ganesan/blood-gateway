@@ -4,7 +4,7 @@ blood-gateway is under the MIT License. The program also contains the work below
 
 | File | What it covers |
 |---|---|
-| `Blood-LICENSE.txt` | [Blood 0.0.25](https://github.com/anomalyco/blood/tree/v0.0.25): its runtime, its standard library and its `http`, `tls`, `bsqlite`, `html` and `schedule` packages |
+| `Blood-LICENSE.txt` | [Blood 0.0.30](https://github.com/anomalyco/blood/tree/v0.0.30): its runtime, its standard library and its `http`, `tls`, `bsqlite`, `html` and `schedule` packages |
 | `Blood-THIRD-PARTY-NOTICES.md` | Work inside Blood. It lists all of Blood, and the program contains only a part of that. Its links to `LICENSE` and `UNICODE-LICENSE.txt` mean the two files beside it that start with `Blood-` |
 | `Blood-UNICODE-LICENSE.txt` | Unicode data inside Blood |
 | `Lobe-Icons-LICENSE.txt` | [Lobe Icons](https://github.com/lobehub/lobe-icons): most of the marks on the panel's Connect page |

@@ -16,8 +16,8 @@ jobs:
           node-version: 22
       - name: Install Blood
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh -o install.sh
-          sh install.sh --version 0.0.25
+          curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.30
           rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
         env:
