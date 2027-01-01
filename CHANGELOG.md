@@ -5,7 +5,7 @@ This file lists what changes in each version of blood-gateway. The version numbe
 ## Unreleased
 
 - Built with [Blood](https://github.com/anomalyco/blood) 0.0.30 instead of 0.0.25. The gateway works as before. Your database, accounts, keys and settings stay as they are, and 0.1.0 can still open the database afterwards.
-- The program is about 10% smaller: 6.7 MB instead of 7.5 MB in the image for arm64.
+- The program is about 10% smaller: 6.7 MB instead of 7.5 MB on arm64, and 8.0 MB instead of 8.8 MB on x64.
 - To build it from source, you need Blood 0.0.30 and clang 18 or later, or Apple's clang 17 or later.
 
 ## 0.1.0 (2026-12-30)
