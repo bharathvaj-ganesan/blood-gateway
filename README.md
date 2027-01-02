@@ -6,9 +6,9 @@
 
 A 6.7 MB AI gateway for OpenAI, Anthropic, Gemini, OpenRouter and any OpenAI-compatible API. Your apps get their own keys, limits and budgets, and the provider keys stay in one place. Written in [Blood](https://github.com/anomalyco/blood).
 
-[![Watch the film](docs/media/film.jpg)](https://bharathvaj-ganesan.github.io/blood-gateway/media/film.mp4)
+[![Watch the film](docs/media/film.jpg)](https://bharathvaj.com/apps/blood-gateway/media/film.mp4)
 
-[Watch the film](https://bharathvaj-ganesan.github.io/blood-gateway/media/film.mp4) or visit [the website](https://bharathvaj-ganesan.github.io/blood-gateway/), where you can try the budgets, keys and fallbacks in small demos.
+[Watch the film](https://bharathvaj.com/apps/blood-gateway/media/film.mp4) or visit [the website](https://bharathvaj.com/apps/blood-gateway/), where you can try the budgets, keys and fallbacks in small demos.
 
 [![Deploy to Coolify](docs/media/deploy-coolify.svg)](docs/docker.md#coolify)
 

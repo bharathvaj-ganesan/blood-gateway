@@ -27,6 +27,7 @@ Each file here records one decision: what the problem was, what was chosen, what
 | [0022](0022-make-the-film-with-hyperframes.md) | Make the launch film with HyperFrames | Accepted |
 | [0023](0023-film-the-real-panel-with-a-script.md) | Film the real panel with a script | Accepted |
 | [0024](0024-build-the-image-from-source-on-distroless.md) | Build the container image from source, on Distroless with a shell | Accepted |
+| [0025](0025-bharathvaj-com-serves-the-site.md) | bharathvaj.com serves the site | Accepted |
 
 0002 to 0011 were written on 2026-12-29 from the finished code. Their alternatives are the realistic other options, not notes from the time. There is no 0019: it was about an install script that was never released, and 0018 says why.
 

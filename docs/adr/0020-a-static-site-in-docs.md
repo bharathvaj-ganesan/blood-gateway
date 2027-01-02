@@ -1,6 +1,6 @@
 # 0020. A static site in `docs/`, with demos of its own
 
-- Status: Accepted
+- Status: Accepted, with the hosting superseded by [0025](0025-bharathvaj-com-serves-the-site.md)
 - Date: 2026-12-30
 
 ## Problem
